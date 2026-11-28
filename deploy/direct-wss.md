@@ -97,7 +97,7 @@ server file, proxy configuration, log, screenshot, or support message.
 > nor print codes: use the manual steps above. Code entry needs a desktop whose
 > **Use remote Imp credentials** form shows a **Connection code** field;
 > automatic issuance needs a server bundle whose `imp-direct-wss` prints one.
-> The release notes say which release first includes them. With one side older,
+> v0.9.0 is the first release that includes both. With one side older,
 > use the manual URL and token, which stay supported everywhere.
 
 With a code-capable server, `imp-direct-wss setup` or `rotate` run with
