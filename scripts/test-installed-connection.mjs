@@ -1320,6 +1320,31 @@ async function syntheticRoute(port, name, hp) {
 
 const actionFeedback = () =>
   evaluate(`document.querySelector('.action-feedback-region')?.textContent.trim()`);
+// Fixed HUD action copy, so a failure can report what the page did without printing it.
+const ACTION_COPY = {
+  pending: 'Forwarding',
+  forwarded: 'Forwarded to the game client',
+  'no-context': 'No current MUD game context',
+  'context-changed': 'Action was not forwarded because the game context changed',
+  'no-consumer': 'Action was not forwarded because the game client action helper',
+  rejected: 'Action was not forwarded',
+  'timed-out': 'Delivery uncertain. Imp did not retry. Detail: Relay action timed out',
+  uncertain: 'Delivery uncertain',
+};
+
+// The control's own handler runs in the page: a pointer press computed before the native window
+// finishes resizing after a panel closes can land beside a footer action.
+const invokeSaved = (label) =>
+  waitFor(
+    () =>
+      evaluate(`(() => {
+        const button = [...document.querySelectorAll(${J(`button[aria-label=${J(label)}]`)})].find(
+          (candidate) => candidate.getClientRects().length && !candidate.disabled);
+        button?.click();
+        return !!button;
+      })()`),
+    `the saved ${label} action`,
+  );
 
 async function defineAction(label, command) {
   await click('button[aria-label="Manage actions"]');
@@ -1800,7 +1825,7 @@ const phases = {
       await defineAlert(alert);
 
       let served = await local.consumer();
-      await click('button[aria-label="Look"]');
+      await invokeSaved('Look');
       served.answer(await served.dispatch());
       await waitFor(
         async () => (await actionFeedback())?.startsWith('Forwarded'),
@@ -1842,7 +1867,7 @@ const phases = {
       // The context is valid on both routes; a new action reaches only the External endpoint, once.
       const retired = await local.consumer();
       served = await external.consumer();
-      await click('button[aria-label="Look"]');
+      await invokeSaved('Look');
       served.answer(await served.dispatch());
       await waitFor(
         async () => (await actionFeedback())?.startsWith('Forwarded'),
@@ -1912,6 +1937,16 @@ try {
     const text = await status().catch(() => null);
     const category = Object.entries(CHECK_COPY).find(([, prefix]) => text?.startsWith(prefix))?.[0];
     console.error(`Installed Managed status: ${category ?? (text ? 'other' : 'empty')}`);
+  }
+  if (phase === 'switch') {
+    const text = await actionFeedback().catch(() => null);
+    console.error('Installed action state:', {
+      feedback:
+        Object.entries(ACTION_COPY).find(([, prefix]) => text?.startsWith(prefix))?.[0] ??
+        (text ? 'other' : 'none'),
+      localActions: socketsTo(LOCAL_ACTION).length,
+      forwardActions: socketsTo('ws://127.0.0.1:8789/action').length,
+    });
   }
   // Allowlisted booleans/enums only. Never print the form, configuration object or native error.
   const state = await evaluate(`(() => {
