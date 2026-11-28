@@ -10,6 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import {
   cancelManagedConnection,
   checkManagedConnection,
+  loadConnectionConfig,
   loadConnectionSettings,
   managedCheckPending,
   saveConnectionSettings,
@@ -90,9 +91,12 @@ describe('native connection settings', () => {
     expect(await loadConnectionSettings()).toBeNull();
 
     await expect(
-      saveConnectionSettings({
-        mode: 'external',
-      }),
+      saveConnectionSettings(
+        {
+          mode: 'external',
+        },
+        true,
+      ),
     ).rejects.toThrow('unavailable outside Tauri');
 
     expect(invoke).not.toHaveBeenCalled();
@@ -118,8 +122,20 @@ describe('native connection settings', () => {
     expect(invoke).toHaveBeenCalledWith('connection_settings');
   });
 
-  it('passes the update as one named Tauri command argument', async () => {
+  it('binds each save to the page generation from boot and returns the native outcome', async () => {
     setTauriRuntime(true);
+    invoke.mockResolvedValueOnce({
+      mode: 'local',
+      stateUrl: null,
+      authenticationToken: null,
+      generation: 41,
+    });
+    // The renderer tuple keeps its shape; the generation stays inside the bridge.
+    await expect(loadConnectionConfig()).resolves.toEqual({
+      mode: 'local',
+      stateUrl: null,
+      authenticationToken: null,
+    });
 
     const saved = {
       mode: 'managed',
@@ -127,53 +143,38 @@ describe('native connection settings', () => {
       sshDestination: { host: 'mud.example.org', username: 'player' },
       remoteUrl: '',
       hasPairingToken: false,
-    };
-    invoke.mockResolvedValueOnce({ running: null, saved, pendingRestart: true });
-
-    await expect(
-      saveConnectionSettings({
-        mode: 'managed',
-        sshDestination: { host: 'mud.example.org', username: 'player' },
-      }),
-    ).resolves.toEqual({
-      running: null,
-      saved,
-      pendingRestart: true,
+    } as const;
+    const outcome = { outcome: 'restart_required', settings: { running: null, saved, pendingRestart: true } };
+    invoke.mockResolvedValueOnce(outcome);
+    const update = { mode: 'managed', sshDestination: saved.sshDestination } as const;
+    await expect(saveConnectionSettings(update, false)).resolves.toEqual(outcome);
+    expect(invoke).toHaveBeenLastCalledWith('save_connection_settings', {
+      generation: 41,
+      connect: false,
+      update,
     });
 
-    expect(invoke).toHaveBeenCalledWith('save_connection_settings', {
-      update: {
-        mode: 'managed',
-        sshDestination: { host: 'mud.example.org', username: 'player' },
-      },
+    // Omitting pairingToken preserves an existing Direct credential.
+    invoke.mockResolvedValueOnce({ outcome: 'activated', settings: outcome.settings });
+    await saveConnectionSettings({ mode: 'direct', remoteUrl: 'wss://new.example/state' }, true);
+    expect(invoke).toHaveBeenLastCalledWith('save_connection_settings', {
+      generation: 41,
+      connect: true,
+      update: { mode: 'direct', remoteUrl: 'wss://new.example/state' },
     });
   });
 
-  it('omits pairingToken when preserving an existing Direct credential', async () => {
+  it('asks for a new page instead of saving without a boot identity', async () => {
+    // A fresh bridge has no boot identity; the shared instance may already hold one.
+    vi.resetModules();
+    const bridge = await import('../src/lib/tunnel.ts');
     setTauriRuntime(true);
-
-    invoke.mockResolvedValueOnce({
-      running: null,
-      saved: {
-        mode: 'direct',
-        sshTarget: '',
-        remoteUrl: 'wss://new.example/state',
-        hasPairingToken: true,
-      },
-      pendingRestart: true,
+    invoke.mockRejectedValueOnce(new Error('bridge failure'));
+    await expect(bridge.loadConnectionConfig()).resolves.toMatchObject({ mode: 'unavailable' });
+    await expect(bridge.saveConnectionSettings({ mode: 'local' }, true)).resolves.toEqual({
+      outcome: 'stale',
     });
-
-    await saveConnectionSettings({
-      mode: 'direct',
-      remoteUrl: 'wss://new.example/state',
-    });
-
-    expect(invoke).toHaveBeenCalledWith('save_connection_settings', {
-      update: {
-        mode: 'direct',
-        remoteUrl: 'wss://new.example/state',
-      },
-    });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('connection_config');
   });
 });
 
@@ -229,13 +230,50 @@ it('latches a native save retirement fault and blocks subsequent checks and save
   vi.resetModules();
   const bridge = await import('../src/lib/tunnel.ts');
   setTauriRuntime(true);
-  invoke.mockRejectedValueOnce('retirement_unconfirmed');
+  invoke.mockResolvedValueOnce({ mode: 'local', stateUrl: null, authenticationToken: null, generation: 1 });
+  await bridge.loadConnectionConfig();
+  const refused = { outcome: 'refused', error: 'retirement_unconfirmed' };
+  invoke.mockResolvedValueOnce(refused);
   const update = { mode: 'managed', sshTarget: 'configured-alias' } as const;
 
-  await expect(bridge.saveConnectionSettings(update)).rejects.toBe('retirement_unconfirmed');
+  await expect(bridge.saveConnectionSettings(update, false)).resolves.toEqual(refused);
   expect(get(bridge.managedCheckRestartRequired)).toBe(true);
   expect(get(bridge.managedCheckPending)).toBe(false);
   expect(bridge.checkManagedConnection({ sshTarget: update.sshTarget })).toBeNull();
-  await expect(bridge.saveConnectionSettings(update)).rejects.toBe('retirement_unconfirmed');
-  expect(invoke).toHaveBeenCalledExactlyOnceWith('save_connection_settings', { update });
+  await expect(bridge.saveConnectionSettings(update, false)).resolves.toEqual(refused);
+  expect(invoke.mock.calls).toEqual([
+    ['connection_config'],
+    ['save_connection_settings', { generation: 1, connect: false, update }],
+  ]);
+});
+
+it('restores a check that outlived a reload and keeps a native fault, never clearing it', async () => {
+  // A fresh bridge stands for a new page: its admission hints start empty.
+  vi.resetModules();
+  const bridge = await import('../src/lib/tunnel.ts');
+  setTauriRuntime(true);
+  const retired = Promise.withResolvers<{ checkActive: boolean; restartRequired: boolean }>();
+  invoke
+    .mockResolvedValueOnce({ checkActive: true, restartRequired: false })
+    .mockReturnValueOnce(retired.promise)
+    .mockResolvedValueOnce({ checkActive: false, restartRequired: false });
+
+  const restoring = bridge.restoreManagedCheckState();
+  // The new page blocks checks and saves until native code reports the old check retired.
+  expect(get(bridge.managedCheckPending)).toBe(true);
+  expect(bridge.checkManagedConnection({ sshTarget: 'configured-alias' })).toBeNull();
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+  retired.resolve({ checkActive: false, restartRequired: true });
+  await restoring;
+  expect(get(bridge.managedCheckPending)).toBe(false);
+  expect(get(bridge.managedCheckRestartRequired)).toBe(true);
+
+  // A later report without the fault cannot clear what this page learned.
+  await bridge.restoreManagedCheckState();
+  expect(get(bridge.managedCheckRestartRequired)).toBe(true);
+  expect(invoke.mock.calls).toEqual([
+    ['managed_check_state'],
+    ['managed_check_state'],
+    ['managed_check_state'],
+  ]);
 });

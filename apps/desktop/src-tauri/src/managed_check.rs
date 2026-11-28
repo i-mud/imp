@@ -117,6 +117,16 @@ impl ShutdownOutcome {
     }
 }
 
+/// Renderer-safe admission state, so a new page restores what an earlier page
+/// knew: whether a check still blocks checks and saves, and whether Imp must
+/// restart before either is admitted again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckState {
+    check_active: bool,
+    restart_required: bool,
+}
+
 impl ManagedCheck {
     fn admit(self: &Arc<Self>, id: u64) -> Result<ActiveCheck, CheckResult> {
         let mut state = self.state.lock();
@@ -209,6 +219,18 @@ impl ManagedCheck {
         outcome
     }
 
+    /// Reports admission state once no check is active, or at `deadline`. A
+    /// retirement fault is never cleared, so later pages keep reporting it.
+    pub(crate) fn settled_state(&self, deadline: Instant) -> CheckState {
+        let mut state = self.state.lock();
+        while state.active.is_some() && !self.retired.wait_until(&mut state, deadline).timed_out() {
+        }
+        CheckState {
+            check_active: state.active.is_some(),
+            restart_required: state.retirement_fault.is_some(),
+        }
+    }
+
     #[cfg(any(test, feature = "runtime-acceptance"))]
     #[allow(dead_code)] // Used by the acceptance harness's copy of this module.
     pub(crate) fn run_with(
@@ -226,6 +248,13 @@ impl ManagedCheck {
 }
 
 pub(crate) struct SaveReservation(Arc<ManagedCheck>);
+
+impl SaveReservation {
+    /// Whether application exit began after this save was admitted.
+    pub(crate) fn closing(&self) -> bool {
+        self.0.state.lock().shutdown_deadline.is_some()
+    }
+}
 
 impl Drop for SaveReservation {
     fn drop(&mut self) {
@@ -311,6 +340,20 @@ pub(crate) fn cancel_managed_connection(
     if let Some(id) = request_id.as_u64() {
         check.cancel(id);
     }
+}
+
+/// Lets a new renderer page restore check admission state it did not observe,
+/// including a check started by the page it replaced.
+#[tauri::command]
+pub(crate) async fn managed_check_state(
+    check: tauri::State<'_, Arc<ManagedCheck>>,
+) -> Result<CheckState, ()> {
+    let check = Arc::clone(check.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        check.settled_state(Instant::now() + SHUTDOWN_BUDGET)
+    })
+    .await
+    .map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -581,5 +624,51 @@ mod tests {
             assert_eq!(check.reserve_save().err(), Some("retirement_unconfirmed"));
             assert_eq!(check.shutdown(), ShutdownOutcome::RetirementUnconfirmed);
         }
+    }
+
+    #[test]
+    fn a_new_page_restores_check_admission_and_a_lasting_fault() {
+        let check = Arc::new(ManagedCheck::default());
+        let idle = CheckState {
+            check_active: false,
+            restart_required: false,
+        };
+        assert_eq!(check.settled_state(Instant::now()), idle);
+        let mut active = check.admit(1).unwrap();
+        // A page that cannot wait still learns that a check blocks checks and saves.
+        assert_eq!(
+            check.settled_state(Instant::now()),
+            CheckState {
+                check_active: true,
+                ..idle
+            }
+        );
+        let other = Arc::clone(&check);
+        let waiter =
+            thread::spawn(move || other.settled_state(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(
+            active.finish(Err(RetirementEvidence::WorkerLost)),
+            CheckResult::RetirementUnconfirmed
+        );
+        let faulted = CheckState {
+            restart_required: true,
+            ..idle
+        };
+        assert_eq!(waiter.join().unwrap(), faulted);
+        // Reloading never clears the fault or its admission refusal.
+        assert_eq!(check.settled_state(Instant::now()), faulted);
+        assert_eq!(check.reserve_save().err(), Some("retirement_unconfirmed"));
+    }
+
+    #[test]
+    fn an_admitted_save_learns_that_exit_began() {
+        let check = Arc::new(ManagedCheck::default());
+        let saving = check.reserve_save().unwrap();
+        assert!(!saving.closing());
+        assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
+        assert!(saving.closing());
+        assert!(check.reserve_save().is_err());
+        drop(saving);
+        assert_eq!(check.shutdown(), ShutdownOutcome::Retired);
     }
 }

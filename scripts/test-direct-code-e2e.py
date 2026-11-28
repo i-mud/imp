@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated end-to-end fixture for Direct connection codes.
+"""Authenticated end-to-end fixture for Direct connection codes and live Direct switching.
 
 Credentials (code, token, runtime configs) live only in this process's memory and in pipes. The one disk
 copy is the disposable ``tunnel.json`` that native settings persistence writes; that is the behaviour under
@@ -7,17 +7,20 @@ test. This script never prints subprocess output beyond fixed failure categories
 
 Chain, against production code with a disposable TLS authority as the only added trust:
 
-1. ``direct_wss.main(["setup", "--public-url", ...])`` runs unmodified on the main thread. Replaced: the
-   terminal (``Terminal`` only answers ``isatty``), the home directory, the ports, and the user systemd
-   manager (``FakeSystemd`` owns the production gateway process, started from the written ``gateway.env``
-   digest). Public verification uses real TLS; ``SSL_CERT_FILE`` names the disposable CA. A run without that
-   trust is the negative control: it must refuse before printing a code and roll back.
-2. The issued code goes to the native store through the runtime-acceptance harness (``direct-code``): refused
-   with other fields or modes, saved without changing the running transport, loaded after a restart (a new
-   process).
-3. The restarted runtime configs go over stdin to Vitest (``apps/desktop/test/direct-code.e2e.ts``), where the real renderer
-   clients authenticate through TLS to the production gateway and relay, receive synthetic state, send
-   exact-context actions once without replay, and are refused with a wrong token. Manual setup from the same
+1. ``direct_wss.main(["setup", "--public-url", ...])`` runs unmodified on the main thread for two separate
+   servers, A and B. Replaced: the terminal (``Terminal`` only answers ``isatty``), the home directories, the
+   ports, and the user systemd managers (``FakeSystemd`` owns each production gateway process, started from
+   its written ``gateway.env`` digest). Public verification uses real TLS; ``SSL_CERT_FILE`` names the
+   disposable CA. A run without that trust is the negative control: it must refuse before printing a code
+   and roll back.
+2. Each issued code goes to the native store through the runtime-acceptance harness (``direct-code``):
+   saved and connected live in one native transaction, refused from the page it retired, unchanged when saved
+   again, and loaded again after a restart (a new process). The same transaction switches A to B, B to its
+   rotated token, to an offline endpoint, and finally to Local, which leaves no Direct token running.
+3. The resulting runtime configs go over stdin to Vitest (``apps/desktop/test/direct-code.e2e.ts``), where the
+   real renderer clients authenticate through TLS to the production gateways and relays, receive synthetic
+   state, send exact-context actions once without replay, are refused with a wrong or replaced token, and
+   switch between pages without carrying state, credentials or actions across. Manual setup from the same
    issuance must yield an identical runtime config.
 
 Run: ``uv run --project services/relay python scripts/test-direct-code-e2e.py``
@@ -54,6 +57,8 @@ DESKTOP = ROOT / "apps/desktop"
 CODE = re.compile(r"^imp1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$", re.M)
 MANUAL_TOKEN = re.compile(r"Direct WSS pairing token \(shown once; not stored\):\n([A-Za-z0-9_-]{43})\n")
 VERIFIED = "Public WSS endpoint: verified."
+# One renderer page's runtime tuple as the native harness reports it.
+Page = dict[str, object]
 
 
 def free_port() -> int:
@@ -261,14 +266,21 @@ class TlsProxy:
             writer.close()
 
 
+class Server:
+    """One disposable Direct server: production relay, gateway behind a TLS proxy, and its own home."""
+
+    def __init__(self, work: Path, label: str) -> None:
+        self.home = work / f"home-{label}"
+        self.home.mkdir(mode=0o700)
+        self.relay_port, self.gateway_port, self.tls_port = free_port(), free_port(), free_port()
+        self.url = f"wss://127.0.0.1:{self.tls_port}/state"
+
+
 class Fixture:
     def __init__(self, work: Path) -> None:
         self.work = work
         self.secrets: set[str] = set()
-        self.home = work / "home"
-        self.home.mkdir(mode=0o700)
-        self.relay_port, self.gateway_port, self.tls_port = free_port(), free_port(), free_port()
-        self.url = f"wss://127.0.0.1:{self.tls_port}/state"
+        self.a, self.b = Server(work, "a"), Server(work, "b")
 
     def redact(self, text: str) -> str:
         for secret in self.secrets:
@@ -308,15 +320,17 @@ class Fixture:
         key.chmod(0o600)
         return ca
 
-    def issue(self, systemd: Callable[..., object], ca: Path | None) -> tuple[int, str, str]:
-        """Production ``imp-direct-wss setup`` on this thread; returns (exit code, stdout, stderr)."""
+    def issue(
+        self, server: Server, systemd: Callable[..., object], ca: Path | None, command: str = "setup"
+    ) -> tuple[int, str, str]:
+        """Production ``imp-direct-wss`` on this thread; returns (exit code, stdout, stderr)."""
         stdout, stderr = Terminal(), io.StringIO()
         replaced = {
             "_supported_platform": lambda: None,
-            "_user_home": lambda: (os.geteuid(), str(self.home)),
+            "_user_home": lambda: (os.geteuid(), str(server.home)),
             "_systemctl": systemd,
-            "_GATEWAY_PORT": self.gateway_port,
-            "_RELAY_PORT": self.relay_port,
+            "_GATEWAY_PORT": server.gateway_port,
+            "_RELAY_PORT": server.relay_port,
         }
         with ExitStack() as patched:
             for name, value in replaced.items():
@@ -329,8 +343,29 @@ class Fixture:
             os.environ.pop("SSL_CERT_DIR", None)
             if ca is not None:
                 os.environ["SSL_CERT_FILE"] = str(ca)  # the only added trust root
-            code = dw.main(["setup", "--public-url", self.url])
+            code = dw.main([command, "--public-url", server.url])
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def issued(
+        self, server: Server, systemd: Callable[..., object], ca: Path, command: str = "setup"
+    ) -> tuple[str, str]:
+        """A verified issuance or rotation; returns (token, code)."""
+        code, output, stderr = self.issue(server, systemd, ca, command)
+        self.check(code == 0, f"trusted {command} failed")
+        issued, manual = CODE.search(output), MANUAL_TOKEN.search(output)
+        if issued is None or manual is None:
+            self.fail(f"{command} did not print a code and a manual token")
+            raise AssertionError
+        token, code_value = issued[2], issued[0]
+        self.secrets |= {token, code_value}
+        self.check(manual[1] == token, "manual token differs from the code credential")
+        self.check(VERIFIED in output and output.index(VERIFIED) < issued.start(), "code before verification")
+        endpoint = b64decode(issued[1]).decode("ascii")
+        self.check(endpoint == server.url, "code endpoint is not the verified URL")
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        env_file = (server.home / ".config/imp/gateway.env").read_text()
+        self.check(env_file == f"IMP_GATEWAY_TOKEN_SHA256={digest}\n", "gateway.env is not the digest alone")
+        return token, code_value
 
     def build_harness(self) -> Path:
         done = subprocess.run(
@@ -351,9 +386,9 @@ class Fixture:
         self.fail("native harness executable not reported")
         raise AssertionError
 
-    def native(self, harness: Path, phase: str, config: Path, stdin: str) -> dict[str, str]:
+    def native(self, harness: Path, phase: str, config: Path, endpoint: str, stdin: str) -> dict[str, Page]:
         done = subprocess.run(
-            [str(harness), "direct-code", phase, str(config), self.url],
+            [str(harness), "direct-code", phase, str(config), endpoint],
             input=stdin,
             capture_output=True,
             text=True,
@@ -363,85 +398,137 @@ class Fixture:
             reasons = [line for line in done.stderr.splitlines() if line.startswith("E2E-FAIL ")]
             self.fail(f"native phase {phase}", "\n".join(reasons))
         pairs = (line.split(" ", 1) for line in done.stdout.splitlines() if line.startswith("E2E-"))
-        return {key: value for key, value in pairs}
+        return {key: json.loads(value) for key, value in pairs}
 
+    def switch(self, harness: Path, config: Path, endpoint: str, update: str) -> tuple[Page, Page]:
+        """One native save-and-connect; returns the page runtimes before and after it."""
+        pages = self.native(harness, "switch", config, endpoint, update)
+        return pages["E2E-BEFORE"], pages["E2E-AFTER"]
 
-def run(f: Fixture, harness: Path, ca: Path) -> None:
-    with (
-        Relay(f.relay_port),
-        ExitStack() as services,
-    ):
-        systemd = FakeSystemd(f.home, f.gateway_port, f.relay_port)
-        services.callback(systemd.close)
-        services.enter_context(
-            TlsProxy(f.work / "leaf.pem", f.work / "leaf.key", f.tls_port, f.gateway_port)
-        )
-
-        # Negative control: the same production issuance without the trusted authority must refuse and roll back.
-        code, output, stderr = f.issue(systemd, None)
-        f.check(code == 1 and "imp1." not in output, "untrusted TLS issuance printed a code or succeeded")
-        f.check("public WSS verification failed" in stderr, "untrusted TLS refusal is not a verification error")
-        f.check("service state restored" in stderr, "untrusted issuance did not roll back")
-        f.check(not (f.home / ".config/imp/gateway.env").exists(), "untrusted issuance kept a credential")
-        f.check(systemd.gateway is None, "untrusted issuance left the gateway running")
-
-        # Real verified issuance with the disposable authority trusted.
-        code, output, stderr = f.issue(systemd, ca)
-        f.check(code == 0, "trusted issuance failed")
-        issued, manual = CODE.search(output), MANUAL_TOKEN.search(output)
-        if issued is None or manual is None:
-            f.fail("issuance did not print a code and a manual token")
-            return
-        token, code_value = issued[2], issued[0]
-        f.secrets |= {token, code_value}
-        f.check(manual[1] == token, "manual token differs from the code credential")
-        f.check(VERIFIED in output and output.index(VERIFIED) < issued.start(), "code before verification")
-        f.check(b64decode(issued[1]).decode("ascii") == f.url, "code endpoint is not the verified URL")
-        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-        env_file = (f.home / ".config/imp/gateway.env").read_text()
-        f.check(env_file == f"IMP_GATEWAY_TOKEN_SHA256={digest}\n", "gateway.env is not the digest alone")
-
-        # Native save by code: refusals, unchanged running transport, then a restart in a new process.
-        first = f.work / "native-code/tunnel.json"
-        saved = f.native(harness, "save-code", first, code_value + "\n")
-        f.check(json.loads(saved["E2E-RUNNING"])["mode"] == "unconfigured", "save changed the running config")
-        code_runtime = json.loads(f.native(harness, "restart", first, token + "\n")["E2E-RUNTIME"])
-        expected = {"mode": "direct", "stateUrl": f.url, "authenticationToken": token}
-        f.check(code_runtime == expected, "restarted runtime is not the issued endpoint and token")
-
-        # Manual setup with the URL and token block of the same issuance.
-        second = f.work / "native-manual/tunnel.json"
-        f.native(harness, "save-manual", second, f"{f.url}\n{token}\n")
-        manual_runtime = json.loads(f.native(harness, "restart", second, token + "\n")["E2E-RUNTIME"])
-        f.check(manual_runtime == code_runtime, "manual and code setup differ")
-
-        # A well-formed code with another token reaches the same endpoint and must be refused there.
-        other = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
-        f.check(other != token, "random wrong token collided")
-        wrong_code = f"imp1.{issued[1]}.{other}"
-        f.secrets |= {other, wrong_code}
-        third = f.work / "native-wrong/tunnel.json"
-        f.native(harness, "save-code", third, wrong_code + "\n")
-        wrong_runtime = json.loads(f.native(harness, "restart", third, other + "\n")["E2E-RUNTIME"])
-
-        # Renderer clients: TLS trust comes only from the disposable authority.
-        payload = json.dumps({"code": code_runtime, "manual": manual_runtime, "wrongToken": wrong_runtime})
+    def renderer(self, stage: str, payload: dict[str, object], ca: Path, expected: int) -> list[str]:
         # The Vitest entry point is run directly; the config's reporter prints only fixed labels and counts.
         done = subprocess.run(
             ["node", "node_modules/vitest/vitest.mjs", "run", "--config", "vitest.direct-code.config.ts"],
-            input=payload,
+            input=json.dumps(payload),
             capture_output=True,
             text=True,
-            env=os.environ | {"NODE_EXTRA_CA_CERTS": str(ca), "IMP_E2E_RELAY_PORT": str(f.relay_port)},
+            env=os.environ
+            | {
+                "NODE_EXTRA_CA_CERTS": str(ca),
+                "IMP_E2E_STAGE": stage,
+                "IMP_E2E_RELAY_A": str(self.a.relay_port),
+                "IMP_E2E_RELAY_B": str(self.b.relay_port),
+            },
             cwd=DESKTOP,
             timeout=600,
         )
         lines = [line for line in done.stdout.splitlines() if line.startswith("DIRECT-E2E-")]
         passed = [line for line in lines if line.startswith("DIRECT-E2E-RESULT passed ")]
-        if done.returncode or len(passed) != 3 or "DIRECT-E2E-SUMMARY passed=3 total=3 errors=0" not in lines:
-            f.fail("renderer Direct runtime scenarios", "\n".join(lines) or "no scenario results reported")
-        print("\n".join(lines))
-        print("PASS: code-based state and action, manual state and action, wrong-token refusal")
+        summary = f"DIRECT-E2E-SUMMARY passed={expected} total={expected} errors=0"
+        if done.returncode or len(passed) != expected or summary not in lines:
+            reported = "\n".join(lines) or "no scenario results reported"
+            self.fail(f"renderer Direct {stage} scenarios", reported)
+        return lines
+
+
+def direct(endpoint: str, token: str) -> dict[str, object]:
+    return {"mode": "direct", "stateUrl": endpoint, "authenticationToken": token}
+
+
+def run(f: Fixture, harness: Path, ca: Path) -> None:
+    a, b = f.a, f.b
+    with (
+        Relay(a.relay_port),
+        Relay(b.relay_port),
+        ExitStack() as services,
+    ):
+        systemd_a = FakeSystemd(a.home, a.gateway_port, a.relay_port)
+        services.callback(systemd_a.close)
+        systemd_b = FakeSystemd(b.home, b.gateway_port, b.relay_port)
+        services.callback(systemd_b.close)
+        for server in (a, b):
+            services.enter_context(
+                TlsProxy(f.work / "leaf.pem", f.work / "leaf.key", server.tls_port, server.gateway_port)
+            )
+
+        # Negative control: the same production issuance without the trusted authority must refuse and roll back.
+        code, output, stderr = f.issue(a, systemd_a, None)
+        f.check(code == 1 and "imp1." not in output, "untrusted TLS issuance printed a code or succeeded")
+        f.check("public WSS verification failed" in stderr, "untrusted TLS refusal is not a verification error")
+        f.check("service state restored" in stderr, "untrusted issuance did not roll back")
+        f.check(not (a.home / ".config/imp/gateway.env").exists(), "untrusted issuance kept a credential")
+        f.check(systemd_a.gateway is None, "untrusted issuance left the gateway running")
+
+        # Real verified issuance with the disposable authority trusted, on two independent servers.
+        token_a, code_a = f.issued(a, systemd_a, ca)
+        token_b, code_b = f.issued(b, systemd_b, ca)
+        f.check(token_a != token_b, "independent servers issued the same token")
+
+        # Native first setup by code connects live; a restart loads the same saved route.
+        first = f.work / "native-code/tunnel.json"
+        before, code_runtime = f.switch(harness, first, a.url, code_a + "\n")
+        f.check(before["mode"] == "unconfigured", "first setup did not start unconfigured")
+        f.check(code_runtime == direct(a.url, token_a), "connected runtime is not the issued route")
+        restarted = f.native(harness, "restart", first, a.url, token_a + "\n")["E2E-RUNTIME"]
+        f.check(restarted == code_runtime, "restarted runtime differs from the connected runtime")
+
+        # Manual setup with the URL and token block of the same issuance.
+        second = f.work / "native-manual/tunnel.json"
+        _, manual_runtime = f.switch(harness, second, a.url, f"{a.url}\n{token_a}\n")
+        f.check(manual_runtime == code_runtime, "manual and code setup differ")
+
+        # A well-formed code with another token reaches the same endpoint and must be refused there.
+        other = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
+        f.check(other not in (token_a, token_b), "random wrong token collided")
+        wrong_code = f"imp1.{code_a.split('.')[1]}.{other}"
+        f.secrets |= {other, wrong_code}
+        third = f.work / "native-wrong/tunnel.json"
+        _, wrong_runtime = f.switch(harness, third, a.url, wrong_code + "\n")
+
+        # One desktop lifetime switches the running route from server A to server B.
+        before, b_runtime = f.switch(harness, first, b.url, code_b + "\n")
+        f.check(before == code_runtime, "the switch did not start from server A")
+        f.check(b_runtime == direct(b.url, token_b), "the switched runtime is not server B")
+
+        # Renderer clients: TLS trust comes only from the disposable authority.
+        issued_lines = f.renderer(
+            "issued",
+            {"code": code_runtime, "manual": manual_runtime, "wrongToken": wrong_runtime, "b": b_runtime},
+            ca,
+            4,
+        )
+
+        # Server B rotates its credential: the same endpoint now needs the replacement token.
+        token_b2, code_b2 = f.issued(b, systemd_b, ca, "rotate")
+        f.check(token_b2 != token_b, "rotation reissued the same token")
+        before, b2_runtime = f.switch(harness, first, b.url, code_b2 + "\n")
+        f.check(before == b_runtime, "the token replacement did not start from server B")
+        f.check(b2_runtime == direct(b.url, token_b2), "the replacement token is not running")
+
+        # An unreachable replacement is still the selected route; nothing falls back to A or B.
+        offline = f"wss://127.0.0.1:{free_port()}/state"
+        token_c = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
+        f.secrets.add(token_c)
+        _, offline_runtime = f.switch(harness, first, offline, f"{offline}\n{token_c}\n")
+        f.check(offline_runtime == direct(offline, token_c), "the offline replacement is not running")
+
+        # Leaving Direct removes its token from the running native route.
+        before, local_runtime = f.switch(harness, first, "-", "local\n")
+        f.check(before == offline_runtime, "the Local switch did not start from the offline route")
+        f.check(
+            local_runtime == {"mode": "local", "stateUrl": None, "authenticationToken": None},
+            "Local still carries a Direct endpoint or token",
+        )
+        f.check("pairingToken" not in first.read_text(), "Local still stores a Direct token")
+
+        rotated_lines = f.renderer(
+            "rotated", {"replaced": b_runtime, "rotated": b2_runtime, "offline": offline_runtime}, ca, 2
+        )
+        print("\n".join(issued_lines + rotated_lines))
+        print(
+            "PASS: code and manual setup, wrong-token refusal, live A-to-B switch, token replacement, "
+            "offline replacement without fallback"
+        )
 
 
 def main() -> int:
@@ -453,7 +540,7 @@ def main() -> int:
         ca = fixture.pki()
         harness = fixture.build_harness()
         run(fixture, harness, ca)
-    print("PASS: verified issuance -> native save -> restart -> Direct authentication, state and action")
+    print("PASS: verified issuance -> native save and connect -> Direct authentication, switching and actions")
     return 0
 
 

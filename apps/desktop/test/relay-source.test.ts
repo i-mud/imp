@@ -268,6 +268,51 @@ describe('RelayStateSource', () => {
     }
   });
 
+  it('lets a retired socket neither authenticate, deliver frames nor reconnect, then resumes freshly', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const events: SourceEvent[] = [];
+      const source = new RelayStateSource({
+        url: 'wss://example.test/state',
+        authenticationToken: 'pairing-token',
+        reconnect: { initialDelayMs: 100, maxDelayMs: 1_000, factor: 2 },
+        webSocketFactory: (url) => {
+          const socket = new FakeWebSocket(url);
+          sockets.push(socket);
+          return socket;
+        },
+      });
+      source.start((event) => events.push(event));
+      const retired = sockets[0];
+      if (retired === undefined) throw new Error('expected relay socket');
+      source.stop();
+      expect(retired.closed).toBe(true);
+      const before = events.length;
+
+      retired.emit('open', new Event('open'));
+      retired.emit('message', new MessageEvent('message', { data: snapshotFrame }));
+      retired.emit('message', new MessageEvent('message', { data: textFrame }));
+      retired.emit('error', new Event('error'));
+      retired.emit('close', new Event('close'));
+      vi.advanceTimersByTime(10_000);
+      expect(retired.sent).toEqual([]);
+      expect(events).toHaveLength(before);
+      expect(sockets).toEqual([retired]);
+
+      source.start((event) => events.push(event));
+      const resumed = sockets[1];
+      if (resumed === undefined) throw new Error('expected a fresh relay socket');
+      retired.emit('message', new MessageEvent('message', { data: snapshotFrame }));
+      expect(events.some((event) => event.kind === 'snapshot')).toBe(false);
+      resumed.emit('open', new Event('open'));
+      expect(resumed.sent).toEqual([JSON.stringify({ type: 'auth', token: 'pairing-token' })]);
+      source.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('prefers a supplied diagnostic detail over the generic reconnect message', () => {
     const sockets: FakeWebSocket[] = [];
     const events: SourceEvent[] = [];

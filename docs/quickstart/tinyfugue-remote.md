@@ -41,8 +41,10 @@ If you installed [v0.5.4](../install-windows.md#published-v054), follow the
 release-specific steps in the matching SSH section instead.
 
 A login or successful **Check connection** doesn't prove the running HUD
-reaches the intended relay or character. Save any connection change and quit
-and reopen Imp to apply it.
+reaches the intended relay or character. Save a server login and quit and
+reopen Imp to apply it. In source builds after v0.9.0, **Save and connect**
+applies Direct and your own SSH tunnel at once; with v0.9.0, save and restart
+for those too.
 
 ## In TinyFugue
 

@@ -107,7 +107,9 @@ export function setupManagedCheckBrowser() {
     async invoke(command, args) {
       switch (command) {
         case 'connection_config':
-          return { mode: 'local', stateUrl, authenticationToken: null };
+          return { mode: 'local', stateUrl, authenticationToken: null, generation: 1 };
+        case 'managed_check_state':
+          return { checkActive: false, restartRequired: false };
         case 'connection_settings':
           return settings();
         case 'tunnel_status':
@@ -129,12 +131,14 @@ export function setupManagedCheckBrowser() {
           return;
         case 'save_connection_settings': {
           fixture.saves++;
-          const { update } = args;
+          const { generation, connect, update } = args;
           fixture.updates.push(JSON.parse(JSON.stringify(update)));
+          // The running route is Managed, so a page may only save; nothing can connect live.
+          if (generation !== 1 || connect !== false) throw new Error('Unexpected browser fixture save');
           if (fixture.failNextSave) {
-            const message = fixture.failNextSave;
+            const error = fixture.failNextSave;
             fixture.failNextSave = null;
-            throw message;
+            return { outcome: 'refused', error };
           }
           const { store } = fixture;
           store.mode = update.mode;
@@ -148,7 +152,8 @@ export function setupManagedCheckBrowser() {
             if (update.pairingToken !== undefined) store.pairingToken = update.pairingToken;
             store.remoteUrl = update.remoteUrl;
           }
-          return settings();
+          const current = settings();
+          return { outcome: current.pendingRestart ? 'restart_required' : 'unchanged', settings: current };
         }
       }
       throw new Error('Unexpected browser fixture command');

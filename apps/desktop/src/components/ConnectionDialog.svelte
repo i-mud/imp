@@ -5,6 +5,7 @@
   import {
     cancelManagedConnection,
     checkManagedConnection,
+    connectsLive,
     managedCheckPending,
     managedCheckRestartRequired,
     MANAGED_CHECK_RESTART_MESSAGE,
@@ -113,6 +114,7 @@
     stored?.mode === 'direct' && stored.hasPairingToken && sameEndpoint(stored.remoteUrl, remoteUrl.trim()),
   );
   const codeDestination = $derived(parseConnectionCode(connectionCode));
+  const connecting = $derived(mode !== null && connectsLive(settings?.running ?? null, mode));
   const checkBlocked = $derived(
     checking || cancelRequested || $managedCheckPending || $managedCheckRestartRequired,
   );
@@ -512,7 +514,7 @@
   <header class="dialog-titlebar" data-tauri-drag-region>
     <div class="dialog-title" data-tauri-drag-region>
       <h2 id="connection-dialog-title">Connection</h2>
-      <p>Changes take effect the next time you start Imp.</p>
+      <p>Saving connects right away, except server logins, which apply after restarting Imp.</p>
     </div>
 
     <button
@@ -625,13 +627,13 @@
 
         {#if mode === 'external'}
           <p class="mode-help">
-            Start your SSH tunnel before opening Imp. Imp uses the existing local endpoint and does not start
-            or stop the tunnel.
+            Start your SSH tunnel first. Imp uses the existing local endpoint and does not start or stop the
+            tunnel.
           </p>
         {:else if mode === 'local'}
           <p class="mode-help">
-            Use this for Mudlet or another supported MUD client running here. Save and restart Imp, then
-            follow your MUD client's setup guide.
+            Use this for Mudlet or another supported MUD client running here. Save and connect, then follow
+            your MUD client's setup guide.
           </p>
         {:else if mode === 'managed'}
           {#if useSshAlias}
@@ -848,8 +850,8 @@
         {#if saved}
           <p class="saved-message" role="status">
             {settings.pendingRestart
-              ? 'Saved. Restart Imp to use this connection.'
-              : 'Connection settings saved.'}
+              ? 'Saved, but not in use yet. Restart Imp to use this connection.'
+              : 'Saved. Imp is already using this connection.'}
           </p>
         {/if}
 
@@ -858,7 +860,7 @@
             Saving this mode removes the locally stored Direct URL and pairing token. Cancel keeps your saved
             configuration and pending changes. Returning to Direct requires re-entering the URL and token; if
             the token is no longer available, obtain a new token by deliberately rotating the server
-            credential. Changes take effect after restart.
+            credential.
           </p>
         {/if}
 
@@ -888,7 +890,7 @@
               type="submit"
               disabled={saving || mode === null || checkBlocked}
             >
-              {saving ? 'Saving…' : 'Save'}
+              {saving ? 'Saving…' : connecting ? 'Save and connect' : 'Save'}
             </button>
           {/if}
           <button

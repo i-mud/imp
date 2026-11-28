@@ -19,7 +19,7 @@ use node::{NodeStatus, NodeSupervisor};
 use tunnel::{TunnelStatus, TunnelSupervisor, NODE_PORT, SSH_FORWARD_PORT};
 use tunnel_config::{
     ConnectionConfigStore, ConnectionSettingsStatus, ConnectionSettingsUpdate, LoadedConfig,
-    RuntimeConnectionConfig, TunnelMode,
+    PageConnection, SaveOutcome, TunnelMode,
 };
 
 /// The desktop connection controller's exposure point for transport
@@ -42,9 +42,16 @@ fn gateway_status(supervisor: tauri::State<'_, Arc<GatewaySupervisor>>) -> Gatew
     supervisor.status()
 }
 
+/// Boots one renderer page: the running transport and the page generation
+/// that its settings changes must present. Waits behind an in-progress save.
 #[tauri::command]
-fn connection_config(config: tauri::State<'_, RuntimeConnectionConfig>) -> RuntimeConnectionConfig {
-    config.inner().clone()
+async fn connection_config(
+    store: tauri::State<'_, Arc<ConnectionConfigStore>>,
+) -> Result<PageConnection, String> {
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.boot())
+        .await
+        .map_err(|_| "Imp could not read connection settings.".to_owned())?
 }
 
 #[tauri::command]
@@ -57,20 +64,42 @@ async fn connection_settings(
         .map_err(|_| "Imp could not read connection settings.".to_owned())?
 }
 
+/// Saves one update and, with `connect`, applies it live when no owned SSH
+/// process would change. Lock order: the store, then admission state, then
+/// tunnel status; the reservation is a token, not a held lock.
 #[tauri::command]
 async fn save_connection_settings(
     store: tauri::State<'_, Arc<ConnectionConfigStore>>,
     check: tauri::State<'_, Arc<ManagedCheck>>,
+    tunnel: tauri::State<'_, Arc<TunnelSupervisor>>,
+    generation: u64,
+    connect: bool,
     update: ConnectionSettingsUpdate,
-) -> Result<ConnectionSettingsStatus, String> {
-    let reservation = check.inner().reserve_save()?;
+) -> Result<SaveOutcome, String> {
+    let reservation = match check.inner().reserve_save() {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return Ok(SaveOutcome::Refused {
+                error: error.into(),
+            })
+        }
+    };
     let store = Arc::clone(store.inner());
+    let tunnel = Arc::clone(tunnel.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        let _reservation = reservation;
-        store.save(update)
+        store
+            .apply(generation, update, connect, |config| {
+                // Exit already waits for this save; it must not also gain a route.
+                if reservation.closing() {
+                    return false;
+                }
+                tunnel.select_unowned(config.mode == TunnelMode::Direct);
+                true
+            })
+            .unwrap_or_else(|error| SaveOutcome::Refused { error })
     })
     .await
-    .map_err(|_| "Imp could not save connection settings.".to_owned())?
+    .map_err(|_| "Imp could not save connection settings.".to_owned())
 }
 
 #[tauri::command]
@@ -98,6 +127,7 @@ pub fn run() {
             save_connection_settings,
             managed_check::check_managed_connection,
             managed_check::cancel_managed_connection,
+            managed_check::managed_check_state,
             alerts_muted
         ])
         .setup(|app| {
@@ -135,7 +165,6 @@ pub fn run() {
 
             let config = tunnel_config::load(&config_path);
             let remote_access = remote_access::load_or_init(&remote_access_path);
-            let runtime_connection = config.runtime_connection_config();
             let tunnel_supervisor = match &config {
                 LoadedConfig::Configured(config) => match config.mode {
                     TunnelMode::External => TunnelSupervisor::external(),
@@ -172,7 +201,6 @@ pub fn run() {
                 GatewaySupervisor::inactive()
             };
 
-            app.manage(runtime_connection);
             app.manage(Arc::new(config_store));
             app.manage(Arc::new(ManagedCheck::default()));
             app.manage(tunnel_supervisor);

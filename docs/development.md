@@ -239,8 +239,27 @@ of External (explicit and legacy), Managed, Direct, invalid-file recovery,
 and the distinction between the running connection and edits saved for the
 next launch. Credential checks use synthetic tokens. Managed and Direct use
 a reserved loopback endpoint; the harness refuses SSH routing overrides. It
-requires the desktop-owned node on 8787 and refuses occupied 8787–8789.
-Passing this gate is not evidence of remote authentication or live game data.
+requires the desktop-owned node on 8787 and refuses occupied 8787–8789,
+except for its own external relay. Except for the Managed diagnostic, each
+phase boots a fresh page after enabling the CDP Network domain, so it observes
+every WebView WebSocket the HUD opens or closes.
+
+Live switching is exercised without restarting the installed process:
+`deferred` connects first setup to Local, `local` switches to External,
+`direct` replaces the token and then the endpoint and removes the credential
+to Local, and `code`/`code-restart` connect pasted codes. Each must reload onto
+only the new route's sockets, close the old consumer, keep the same desktop
+process and the single desktop node, and show matching running and saved
+summaries. Managed phases must keep the page and its consumer. `switch` starts
+a production relay on 8789 as the player's own tunnel and two synthetic MUD
+clients that publish distinguishable characters with one shared context: it
+refuses Save and connect while an action is held (writing nothing), switches
+Local to External and back, sends an action to each route once, keeps theme,
+layout, a saved action and alert, and checks that the external relay is
+still running afterwards. The Managed diagnostic additionally reloads the page
+during a held check and requires checks and saves to stay blocked until that
+check retires. Passing this gate is not evidence of remote authentication or
+live game data.
 
 Direct connection codes have their own phases. `code` pastes a synthetic code
 (outer whitespace and CRLF included) on a Local desktop through the real

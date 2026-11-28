@@ -21,13 +21,17 @@ known values but must mark them as not fresh.
 - the relay's periodic stale-window check
 - `check_managed_connection` / `cancel_managed_connection` - one-shot
   Managed SSH form diagnostic, separate from the HUD lifecycle below
+- `save_connection_settings` with `connect` - the HUD's Save and connect,
+  which can replace the page's consumer route (see
+  [live route replacement](#live-route-replacement))
 
 ## Flow
 
 An unconfigured or unavailable native consumer starts no connection
 lifecycle. The HUD can open connection settings without polling a relay or
-dispatching actions. Saving a route leaves the consumer unchanged until the
-next application launch. See [native configuration](managed-runtime.md#desktop-tunnel-boundary).
+dispatching actions. Saving can replace the consumed route only through
+[live route replacement](#live-route-replacement); Managed SSH changes still
+wait for the next application launch. See [native configuration](managed-runtime.md#desktop-tunnel-boundary).
 
 ```
 idle
@@ -131,6 +135,68 @@ For an already-running TF using the old hook, install the new bundle and run
 MUD is unnecessary to restore a matching checkpoint. Without one (including
 after a reboot), the feed waits for character identity from GMCP.
 
+## Live route replacement
+
+Ordinary reconnection keeps the page and its route: the same
+`RelayStateSource` retries the same endpoint, and the retained snapshot stays
+visible but not fresh. A route change never happens inside a page. Each page
+boot registers a native page generation with `connection_config`; only that
+page may change settings, and an activation retires it.
+
+**Save and connect** (`apps/desktop/src/components/Hud.svelte`) breaks the old
+route before making the new one:
+
+1. Synchronously refuse while an action is pending (nothing is written), then
+   gate further actions.
+2. When the change may be live (neither side is Managed SSH, and the route may
+   differ), retire the consumer: `HudStore.detach()` stops the state source,
+   which clears its reconnect timer, closes its socket and ignores every late
+   open, frame or close from it. Action sockets need no step: the refusal
+   guarantees every earlier invocation settled, and a settled invocation never
+   sends from a late open.
+3. One native transaction admits the save, validates and persists the exact
+   update, and, with `connect`, makes that same configuration the running route.
+4. `activated`, `stale` or a missing reply: reload the page, never resume. The
+   new page boots through `main.ts` → `createRuntimeClients()` → `App` →
+   `HudStore` with an empty model, so the old character, context, `seq`
+   high-water mark, feed state, text, feedback and alert baselines are gone, and
+   actions wait for a context received on the new route. A failed reload leaves
+   the page retired and asks the player to restart Imp.
+5. `unchanged`, `restart_required` or `refused`: restart the same source on the
+   same route if it was paused. Its first `connecting` event clears the
+   actionable context until the normal connection lifecycle re-establishes it.
+
+A Direct save that keeps the endpoint and token can only be compared natively,
+so it briefly reconnects the same route. Theme, layout, actions, alerts and
+their mute state, and window position persist outside the page. Closing a
+socket doesn't withdraw bytes already sent: an action that settled as uncertain
+stays uncertain, and nothing is retried on the new route.
+
+Disposition of a **Save and connect** by running route (rows) and saved route
+(columns). _Live_ saves, activates and reloads; _restart_ saves and keeps the
+running route until Imp restarts; _same_ saves an equivalent route without
+activation or reload.
+
+| Running \ saved | Local   | External SSH | Managed SSH                        | Direct WSS                            |
+| --------------- | ------- | ------------ | ---------------------------------- | ------------------------------------- |
+| Unconfigured    | live    | live         | restart                            | live                                  |
+| Local           | same    | live         | restart                            | live                                  |
+| External SSH    | live    | same         | restart                            | live                                  |
+| Managed SSH     | restart | restart      | same; changed destination: restart | restart                               |
+| Direct WSS      | live    | live         | restart                            | same; changed endpoint or token: live |
+
+A changed Direct token is a different route even when the endpoint and the
+redacted summaries match. An unreachable replacement stays selected and
+reconnects; nothing falls back. Unavailable settings refuse every save until
+the file is restored or moved aside and Imp restarts. A native retirement
+fault, an active or retiring Managed check, a pending action, or an exit that
+has already begun refuses before anything is written; an exit that begins
+during the save lets it finish without activating it. A superseded page's
+request is reported stale and writes nothing, and that page reloads. An adopted
+or foreign `8789` listener, and any owned Managed supervisor, stay untouched
+because every Managed transition is restart-only. Imp never stops a player's
+own External tunnel.
+
 ## One-shot Managed SSH diagnostic
 
 The diagnostic does not start a `RelayStateSource`, change HUD state, or
@@ -190,9 +256,14 @@ current. `apps/desktop/test/model.test.ts` pins this as a regression.
 Backoff is exponential with jitter and a cap, so a long outage does not become
 a reconnect storm when the relay returns.
 
-## Relevant tests
-
 - `apps/desktop/test/relay-source.test.ts` - phases, backoff, `stop()`,
+  diagnostic detail, authenticated connection confirmation on `hello`, and a
+  retired socket's late open, frames, close and reconnect timer
+- `apps/desktop/test/connection-switch.dom.test.ts` - Save and connect
+  ordering, pending-action refusal, refusal resume, unknown or stale outcomes,
+  failed reload, retired reconnect timers and restored native faults
+- `apps/desktop/test/direct-code.e2e.ts` with `scripts/test-direct-code-e2e.py` -
+  authenticated A-to-B, token-replacement and offline replacement pages
   diagnostic detail, and authenticated connection confirmation on `hello`
 - `apps/desktop/src-tauri/src/node.rs` - local-node ownership and health
   supervision
@@ -248,5 +319,6 @@ Published `v0.4.1` artifacts later passed the same recovery on a clean
 directly-addressed VPS, with the same TF process and context kept across a
 relay/feed/gateway restart and one action consumer. Slice 25 is complete. See
 `docs/status.md`.
-This historical verification does not cover the one-shot diagnostic. Its
-evidence is tracked separately in [Slice 29 status](../../status.md#slice-29---connection-onboarding).
+This historical verification does not cover the one-shot diagnostic or live
+route replacement. Their evidence is tracked separately in
+[Slice 29 status](../../status.md#slice-29---connection-onboarding).
