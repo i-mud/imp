@@ -160,12 +160,13 @@ recruitment requirements remain unchanged. The
 [roadmap](roadmap.md#slice-29---connection-onboarding) separates the read-only
 diagnostic from deferred strict gameplay transport.
 
-**29.4, current source only (unreleased, unmerged):** Direct connection codes.
-`imp-direct-wss setup/rotate --public-url` can print an `imp1.` code that
-carries a verified `wss://HOST[:PORT]/state` endpoint and the pairing token.
-The desktop's **Use remote Imp credentials** form can accept the code, show the
-decoded endpoint for review, and then save as before. The contract and bounds
-are in the [Direct WSS guide](../deploy/direct-wss.md#connection-codes).
+**29.4 implemented and published in [v0.9.0](https://github.com/i-mud/imp/releases/tag/v0.9.0)
+([PR #74](https://github.com/i-mud/imp/pull/74), merge `a400786d04`).** Direct
+connection codes. `imp-direct-wss setup/rotate --public-url` prints an `imp1.`
+code carrying the verified `wss://HOST[:PORT]/state` endpoint and the pairing
+token. The desktop's **Use remote Imp credentials** form accepts the code,
+shows the decoded endpoint for review, and saves as before. The contract and
+bounds are in the [Direct WSS guide](../deploy/direct-wss.md#connection-codes).
 Manual URL and token entry stays supported and the server still prints the raw
 token. The issuer, native save and renderer preview share one format corpus.
 The tagged v0.8.0 native loader read all seven valid candidate saves with the
@@ -173,13 +174,31 @@ exact endpoint and token. The [masked preview](audits/direct-code-browser/browse
 and [restart notice](audits/direct-code-browser/browser-direct-saved.png) are
 controlled Chromium evidence, not installed network traffic.
 
-`npm run test:direct-code` exercises verified issuance, native save and reload,
-and the production renderer clients against the authenticated gateway and relay
-behind a disposable TLS edge. The Windows PR gate separately installs the
-candidate NSIS and exercises code entry and relaunch with synthetic settings.
-Neither gate tests published artifacts, public DNS, NAT reachability or an
-independent player's setup. During play, confirm the intended character's
-vitals update.
+Evidence is separated by kind:
+
+- **Authenticated Direct source fixture:** `npm run test:direct-code` runs
+  verified issuance, native save and reload, and the production renderer
+  clients against the authenticated gateway and relay behind a disposable TLS
+  edge. All three scenarios passed on the final head: code-derived state and
+  exact-context action without replay, identical manual setup, and wrong-token
+  refusal.
+- **Installed native configuration:** the final-head
+  [Windows run 46179383983](https://github.com/i-mud/imp/actions/runs/46179383983)
+  installed the candidate NSIS and passed all thirteen phases, including code
+  entry, relaunch and `managed-diagnostic`, using reserved loopback endpoints
+  that are never contacted. Both Managed SSH matrices passed 20/20, and hosted
+  server bundle acceptance passed.
+- **Published-artifact acceptance:** none recorded. The v0.9.0 installer and
+  server bundle have not been exercised through ordinary play.
+
+Limits: a code contains the reusable pairing token, so treat it as the token.
+Unsupported endpoint spellings need manual configuration. Import doesn't test
+connectivity, and TLS, DNS and public reachability requirements are
+unchanged. The server keeps only a digest, so an existing token can't be
+recovered. Save and restart remain necessary; confirm the intended
+character's vitals update during play. Strict Guided gameplay stays deferred.
+Published-artifact gameplay acceptance and independent player onboarding
+remain outstanding (29.7).
 
 ## Slice 28 — External Alpha Readiness
 
