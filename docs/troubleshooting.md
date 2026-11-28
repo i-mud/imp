@@ -54,10 +54,10 @@ session don't establish that.
 - **Check and recover:** In **Settings → Connection → Manage**, check the
   connection **In use** (in v0.5.4, the selection shows what was last saved).
   Follow the matching route:
-  - **Managed SSH (Use my server login):** In a current source build, select
+  - **Managed SSH (Use my server login):** In v0.8.0 or later, select
     **Check connection** with the same server details or SSH alias. It checks
     the entered login and the relay's reported feed, not the running HUD
-    route or desktop port. Use the
+    route, desktop port or character. Use the
     [terminal preflight](../deploy/ssh.md#terminal-preflight) in v0.7.0 and
     earlier or to investigate the login. Handle prompts in your own SSH client.
     If the host key is unexpected or has changed, stop and verify it with
@@ -168,13 +168,13 @@ not evidence that your server login failed. Your saved settings are unchanged.
   and [bounded public verification](../deploy/operator-reference.md#bounded-public-verification).
   Don't rotate to diagnose a connection failure. Rotation is a deliberate
   server change that invalidates the old token for all clients using it.
-- **Connection code rejected (source builds only):** The code must be copied
+- **Connection code rejected:** The code must be copied
   whole, with no edits, from a server that printed it. A rejection doesn't say
   why, to avoid exposing the secret. Re-copy it; otherwise use the manual
   fallback the server printed beside it, or the URL and token separately. A
-  code can't encode some endpoints, and published installers up to v0.8.0
-  don't read codes. See the
-  [code format](../deploy/direct-wss.md#connection-codes-source-only). If the
+  code can't encode some endpoints, and desktops through v0.8.0 don't read
+  codes. See the
+  [code format](../deploy/direct-wss.md#connection-codes). If the
   code was shared somewhere untrusted, ask the operator to rotate.
 
 ## Connection settings don't take effect

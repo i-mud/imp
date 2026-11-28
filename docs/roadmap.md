@@ -1141,7 +1141,7 @@ on Windows and Unix before replacing the current route.
 **29.4: Direct connection codes (source only).** A server prints one
 `imp1.` code after public verification so the player pastes one value instead
 of a URL and token. The desktop decodes it with the strict grammar in the
-[Direct WSS guide](../deploy/direct-wss.md#connection-codes-source-only), shows
+[Direct WSS guide](../deploy/direct-wss.md#connection-codes), shows
 the endpoint for review, and saves through the existing Direct path; manual
 entry remains for older servers, endpoints a code can't represent, and
 unverified or retained credentials. Endpoint binding from 29.4a is unchanged.

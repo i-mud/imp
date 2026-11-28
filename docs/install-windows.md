@@ -25,9 +25,9 @@ That confirms the desktop build, not that it is connected or receiving state.
 
 ## Configure the connection
 
-The published v0.7.0 release supports the Connection dialog and Managed SSH
-server-login fields or an existing alias. Current source builds add a
-Managed SSH **Check connection** button. For the older manager, see
+v0.7.0 and later support the Connection dialog and Managed SSH server-login
+fields or an existing alias. v0.8.0 adds a Managed SSH **Check connection**
+button. For the older manager, see
 [Published v0.5.4](#published-v054).
 
 On a fresh launch, select **Set up connection**. **Not now** dismisses the
@@ -73,8 +73,8 @@ Use [Local for Mudlet on this Windows PC](quickstart/mudlet-windows.md).
 Choose **On another computer or server → Use my server login**.
 
 Follow [Managed SSH](../deploy/ssh.md#managed-ssh) to establish host trust,
-prepare your OpenSSH login, and check it. Use **Check connection** in a current
-source build or the terminal preflight with the published v0.7.0 release.
+prepare your OpenSSH login, and check it. Use **Check connection** in v0.8.0
+or the terminal preflight with v0.7.0. Then save and restart Imp.
 
 ## External SSH
 
@@ -91,8 +91,9 @@ Use [Direct desktop configuration](../deploy/direct-wss.md#direct-desktop-config
 to pair for the first time. If you're [changing a saved endpoint](../deploy/direct-wss.md#changing-a-saved-endpoint),
 check which token to enter **before** saving the new URL.
 
-Source builds can also take a server-printed [connection code](../deploy/direct-wss.md#connection-codes-source-only);
-published installers up to v0.8.0 cannot, so enter the URL and token.
+A desktop that supports [connection codes](../deploy/direct-wss.md#connection-codes)
+shows a **Connection code** field here. Desktops through v0.8.0 don't; enter
+the URL and token. Check the release notes for availability.
 
 ## Mudlet integration
 

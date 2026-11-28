@@ -91,15 +91,14 @@ server file, proxy configuration, log, screenshot, or support message.
    you're stuck, or the [first-use guide](../docs/first-use.md#check-that-imp-is-working)
    for more on the HUD indicators.
 
-## Connection codes (source only)
+## Connection codes
 
-> **Not in a published release.** v0.8.0 and earlier installers and server
-> bundles neither print nor accept codes: with a release, use the manual steps
-> above. With a source build of both the server and the desktop, the code is the
-> preferred route and the manual URL and token entry stays as the fallback.
-> Mixed pairs (release on either side) need the manual route. No acceptance of
-> codes on an installed artifact, live server, NAT deployment or by an
-> independent player is recorded yet.
+> **Compatibility.** Desktops and server bundles through v0.8.0 neither accept
+> nor print codes: use the manual steps above. Code entry needs a desktop whose
+> **Use remote Imp credentials** form shows a **Connection code** field;
+> automatic issuance needs a server bundle whose `imp-direct-wss` prints one.
+> The release notes say which release first includes them. With one side older,
+> use the manual URL and token, which stay supported everywhere.
 
 With a code-capable server, `imp-direct-wss setup` or `rotate` run with
 `--public-url` prints, after public verification and the URL lines:
@@ -125,7 +124,7 @@ message. The server stores only the token digest and can't reprint the code.
 Terminal delivery isn't atomic or recoverable: if the terminal fails or the
 session is interrupted mid-handoff, treat the credential as exposed and rotate.
 
-To pair in a source build: copy the code and paste it into the masked
+To pair with a supporting desktop: copy the code and paste it into the masked
 **Connection code** field of **Use remote Imp credentials**. The form is
 code-first unless a Direct connection is already saved. It then shows
 `Imp will connect to` and the decoded `wss://…/state` endpoint. **Review** it

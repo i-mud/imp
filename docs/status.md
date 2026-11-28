@@ -165,7 +165,7 @@ diagnostic from deferred strict gameplay transport.
 carries a verified `wss://HOST[:PORT]/state` endpoint and the pairing token.
 The desktop's **Use remote Imp credentials** form can accept the code, show the
 decoded endpoint for review, and then save as before. The contract and bounds
-are in the [Direct WSS guide](../deploy/direct-wss.md#connection-codes-source-only).
+are in the [Direct WSS guide](../deploy/direct-wss.md#connection-codes).
 Manual URL and token entry stays supported and the server still prints the raw
 token. The issuer, native save and renderer preview share one format corpus.
 The tagged v0.8.0 native loader read all seven valid candidate saves with the

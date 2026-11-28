@@ -14,8 +14,9 @@ loopback relay.
 The installed Linux bundle's `imp-direct-wss setup|rotate|status` command
 manages only the supported target-user service and fixed configuration paths.
 Setup and rotation require terminal stdin/stdout before mutation; plaintext
-token output (and, with `--public-url` for a representable URL, a source-only
-connection code that embeds the token) is reserved for deliberate one-time handoff. Status does not
+token output (and, from a supporting bundle with `--public-url` for a
+representable URL, a connection code that embeds the token) is reserved for
+deliberate one-time handoff. Status does not
 mutate or disclose credentials. The connection-oriented installer leaves a fresh
 gateway disabled for SSH/install-only, or delegates verified Direct setup after
 preparing its narrow Caddy edge. Ordinary upgrades preserve prior enablement

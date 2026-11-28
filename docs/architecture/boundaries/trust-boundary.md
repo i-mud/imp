@@ -187,7 +187,7 @@ gateway:
   prior token authenticates again and must be treated as immediate containment
   work.
 
-A source-only Direct connection code (`imp1.`, unreleased) bundles an encoded
+A Direct connection code (`imp1.`; supporting desktops and bundles only) bundles an encoded
 endpoint with the existing reusable pairing token. Possession grants exactly
 the same access as possession of the token:
 
