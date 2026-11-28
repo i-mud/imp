@@ -10,6 +10,12 @@ public release versions.
 
 No changes yet.
 
+## [0.9.0] - 2026-11-28
+
+### Features
+
+- simplify Direct WSS setup with connection codes ([0675387](https://github.com/i-mud/imp/commit/0675387d1582f94264fcb401f5d586c9742c0218))
+
 ## [0.8.0] - 2026-11-28
 
 ### Bug Fixes
