@@ -30,9 +30,9 @@ Then choose who runs the SSH connection:
 
 - **Use my server login:** Follow [Managed SSH](../../deploy/ssh.md#managed-ssh)
   if your verified Windows OpenSSH login works without prompts. Enter the
-  server, username and optional SSH port, or use an existing alias. The
-  published v0.7.0 installer uses a terminal preflight; current source builds
-  offer **Check connection** instead.
+  server, username and optional SSH port, or use an existing alias. v0.8.0
+  offers **Check connection**; v0.7.0 uses a terminal preflight. Both need
+  established host trust and a noninteractive login.
 - **Advanced → Use my own SSH tunnel:** Follow
   [External SSH](../../deploy/ssh.md#external-ssh) if you need authentication
   prompts or prefer manual control.

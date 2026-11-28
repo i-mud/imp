@@ -26,12 +26,12 @@ reach it. Never bind the relay or the SSH forward to a public interface.
 ## Managed SSH
 
 Use [server and username](#server-and-username) or an
-[existing SSH alias](#existing-ssh-alias). In a current source build, select
+[existing SSH alias](#existing-ssh-alias). From v0.8.0, select
 **Check connection** instead of running a separate terminal preflight.
-The published [v0.7.0 installer](https://github.com/i-mud/imp/releases/tag/v0.7.0)
+The [v0.7.0 installer](https://github.com/i-mud/imp/releases/tag/v0.7.0)
 supports both login forms but has no in-app check: use the
-[terminal preflight](#terminal-preflight) instead. Neither version handles SSH
-prompts in Imp.
+[terminal preflight](#terminal-preflight) instead. Either way, first establish
+host trust and a noninteractive login; Imp doesn't handle SSH prompts.
 
 ### Server and username
 
@@ -126,7 +126,7 @@ settings; switching to separate fields is optional.
 
 ### Check, save and restart
 
-1. In a current source build, select **Check connection**. Imp uses the
+1. In v0.8.0 or later, select **Check connection**. Imp uses the
    entered login without saving it or changing the running connection. The
    check opens one temporary SSH stream to the server's loopback relay, reads
    its game-feed status, and closes. It requires forwarding permission but
@@ -156,8 +156,8 @@ you're unsure. The Managed gameplay forward is unchanged.
 ### Terminal preflight
 
 In v0.7.0 and earlier, test a fresh noninteractive login from PowerShell on the
-Windows account that runs Imp. This is optional troubleshooting if your build
-has **Check connection**. For separate server fields, use the same host,
+Windows account that runs Imp. From v0.8.0 this is optional troubleshooting
+beside **Check connection**. For separate server fields, use the same host,
 username and port as in Imp; omit `-p 2222` if you leave the port blank:
 
 ```powershell

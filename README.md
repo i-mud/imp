@@ -17,9 +17,9 @@ the installed Windows app or live gameplay._
 
 Use Imp only on computers where you trust the other users and programs. This applies to your Windows PC and any server running Imp.
 
-The published [v0.7.0 release](https://github.com/i-mud/imp/releases/tag/v0.7.0)
-includes **Set up connection** and accepts server login details or an SSH alias
-for Managed SSH. The in-app **Check connection** is for current source builds.
+Since v0.7.0, **Set up connection** accepts server login details or an SSH
+alias for Managed SSH. v0.8.0 adds the in-app **Check connection**; with v0.7.0,
+use the [terminal preflight](deploy/ssh.md#terminal-preflight) instead.
 
 ### Local Mudlet on Windows
 
@@ -27,7 +27,7 @@ for Managed SSH. The in-app **Check connection** is for current source builds.
 
 ### Remote TinyFugue on Linux
 
-- **My MUD client runs on another computer or server.** Follow the [remote TinyFugue quick start](docs/quickstart/tinyfugue-remote.md) for SSH. If your server uses a public `wss:` endpoint instead, follow the [Direct WSS guide](deploy/direct-wss.md).
+- **My MUD client runs on another computer or server.** Follow the [remote TinyFugue quick start](docs/quickstart/tinyfugue-remote.md) for SSH. If your server uses a public `wss:` endpoint instead, follow the [Direct WSS guide](deploy/direct-wss.md). Desktops through v0.8.0 take the server's WSS URL and token separately. A desktop and server bundle that support [connection codes](deploy/direct-wss.md#connection-codes) let you paste one code instead; the release notes say which release first includes them.
 
 #### What you need
 
