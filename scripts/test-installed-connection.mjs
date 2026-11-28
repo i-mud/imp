@@ -56,15 +56,28 @@ await new Promise((resolve, reject) => {
 
 // WebView socket traffic of this page and of every page that replaces it. Frames can carry
 // credentials, so they are only ever compared, never printed.
-const network = { created: [], closed: new Set() };
+const network = { created: [], opened: new Set(), closed: new Set() };
 socket.addEventListener('message', ({ data }) => {
   const { method, params } = JSON.parse(data);
   if (method === 'Network.webSocketCreated') network.created.push({ id: params.requestId, url: params.url });
-  else if (method === 'Network.webSocketClosed') network.closed.add(params.requestId);
+  else if (
+    method === 'Network.webSocketFrameReceived' ||
+    (method === 'Network.webSocketHandshakeResponseReceived' && params.response?.status === 101)
+  ) {
+    network.opened.add(params.requestId);
+  } else if (method === 'Network.webSocketClosed') network.closed.add(params.requestId);
 });
 const socketsTo = (url, from = 0) => network.created.slice(from).filter((created) => created.url === url);
 const onlySocketsTo = (prefix, from) =>
   network.created.slice(from).every(({ url }) => url.startsWith(prefix));
+// Connected consumers only: attempts made before an endpoint listened have already closed.
+const liveSocketsTo = (url) =>
+  waitFor(() => {
+    const live = socketsTo(url)
+      .map(({ id }) => id)
+      .filter((id) => network.opened.has(id) && !network.closed.has(id));
+    return live.length > 0 && live;
+  }, `a connected consumer of ${url}`);
 
 let sequence = 0;
 function cdp(method, params) {
@@ -237,14 +250,24 @@ async function expectReload(action) {
   await loaded;
 }
 
-// Save and connect retires the running consumer before Imp replaces the page through its startup path.
-// The reload proves the submission; returns the socket index where the replacement page begins.
+// Save and connect retires the running consumer while it handles the click, before Imp replaces the
+// page through its startup path. Returns the socket index where the replacement page begins: any
+// later socket of the old page would mean its consumer survived retirement.
 async function saveAndConnect(label = 'Save and connect') {
-  const before = network.created.length;
-  await expectReload(() => click(`${DIALOG} button`, label));
+  let start;
+  await expectReload(async () => {
+    const clicked = evaluate(`new Promise(resolve => {
+      const done = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { document.removeEventListener('click', done, true); resolve(false); }, 12000);
+      document.addEventListener('click', done, {capture: true, once: true});
+    })`);
+    await click(`${DIALOG} button`, label);
+    ok(await clicked, `${label} did not receive a click`);
+    start = network.created.length;
+  });
   await waitFor(() => visible('button[aria-label="Settings"]'), 'the replacement HUD');
   ok(!(await visible(DIALOG)), 'The replacement page reopened the connection manager');
-  return before;
+  return start;
 }
 
 // Distinguishes the current page from a replacement without touching the page.
@@ -1558,7 +1581,8 @@ const phases = {
     ok(bytesAre(before), 'Rejected server login settings changed the file');
     await typeInto(SSH_PORT, String(DESTINATION.port));
     const page = await pageId();
-    const local = socketsTo(LOCAL_STATE);
+    const running = await liveSocketsTo(LOCAL_STATE);
+    const saving = network.created.length;
     await save();
     await dialogShows(SAVED_PENDING);
     await summaryShows('In use', 'This computer');
@@ -1568,7 +1592,7 @@ const phases = {
     // A server login waits for restart: the Local consumer keeps running on the same page.
     ok((await pageId()) === page, 'A restart-only save replaced the page');
     ok(
-      local.length > 0 && local.every(({ id }) => !network.closed.has(id)),
+      running.every((id) => !network.closed.has(id)) && socketsTo(LOCAL_STATE, saving).length === 0,
       'A restart-only save paused the running consumer',
     );
     await closeManager('footer', MANAGER_TRIGGER);
@@ -1786,6 +1810,8 @@ const phases = {
       // While an action is in flight, Save and connect writes nothing and pauses nothing.
       const held = await local.consumer();
       const page = await pageId();
+      const localStates = await liveSocketsTo(LOCAL_STATE);
+      const requested = network.created.length;
       const refusal = await requestSwitchDuringAction();
       ok(
         refusal === 'Wait for the current action to finish, then save again.',
@@ -1794,9 +1820,8 @@ const phases = {
       const pending = await held.dispatch();
       ok(configIs({ mode: 'local' }), 'A refused save wrote settings');
       ok((await pageId()) === page, 'A refused save replaced the page');
-      const localStates = socketsTo(LOCAL_STATE).map(({ id }) => id);
       ok(
-        localStates.length > 0 && localStates.every((id) => !network.closed.has(id)),
+        localStates.every((id) => !network.closed.has(id)) && socketsTo(LOCAL_STATE, requested).length === 0,
         'A refused save paused the consumer',
       );
       held.answer(pending);
@@ -1810,10 +1835,7 @@ const phases = {
       ok(config().mode === 'external', 'External was not saved');
       external.publish();
       await hudShows(external.name, external.hp);
-      ok(
-        localStates.every((id) => network.closed.has(id)),
-        'The Local consumer outlived the switch',
-      );
+      await waitFor(() => localStates.every((id) => network.closed.has(id)), 'the Local consumer to close');
       await bodyLacks(local.name);
       await assertPreferences('Look', alert);
 
@@ -1863,6 +1885,12 @@ try {
     await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setupManagedCheckBrowser})()` });
     await reloadPage();
   } else if (phase !== 'managed-diagnostic') {
+    // Imp's own first navigation must commit first; reloading a pending navigation would cancel it.
+    await waitFor(
+      () =>
+        evaluate(`location.href === ${J(pageUrl)} && document.readyState === 'complete'`).catch(() => false),
+      'the first Imp page',
+    );
     // A fresh page booted after attaching makes every consumer and action socket of the phase observable.
     // The Managed diagnostic keeps its first page: its fixture audits that exact consumer.
     await reloadPage();
@@ -1892,7 +1920,8 @@ try {
     return { open: !!d, local: selected('client-location') === 'local',
       external: selected('remote-method') === 'external', submitEnabled: !!d?.querySelector('button[type=submit]:enabled'),
       error: !!d?.querySelector('.error'), saved: !!d?.querySelector('.saved-message'),
-      pending: !!d?.innerText.includes('Saved for next launch') };
+      pending: !!d?.innerText.includes('Saved for next launch'), page: location.href === ${J(pageUrl)},
+      mounted: !!document.getElementById('app')?.childElementCount };
   })()`).catch(() => null);
   console.error('Installed form state:', state);
   process.exitCode = 1;
