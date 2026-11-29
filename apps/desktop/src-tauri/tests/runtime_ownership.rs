@@ -729,6 +729,93 @@ fn normal_shutdown_and_restart_release_owned_listeners() {
 }
 
 #[test]
+fn gameplay_tree_retirement_preserves_independent_processes_and_listener() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let external_record = directory.path().join("external");
+    let mut external_child = Parent::new(
+        Command::new(HARNESS)
+            .arg("external-worker")
+            .arg(&external_record)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let external = Process::read(&external_record);
+    assert_eq!(external.pid, external_child.child.id());
+
+    // Node and gateway share the desktop runtime owner, not the gameplay owner.
+    let desktop = runtime::RuntimeOwner::new().unwrap();
+    let services = ["node", "gateway"].map(|role| {
+        let record = directory.path().join(role);
+        let mut command = Command::new(HARNESS);
+        command.arg("worker").arg(&record);
+        let child = desktop
+            .spawn(
+                command.get_program(),
+                command.get_args(),
+                runtime::RuntimeStdout::Null,
+            )
+            .unwrap();
+        let observed = Process::read(&record);
+        assert_eq!(observed.pid, child.id());
+        (child, observed)
+    });
+
+    let gameplay = runtime::RuntimeOwner::new().unwrap();
+    let child_record = directory.path().join("gameplay");
+    let descendant_record = directory.path().join("gameplay-descendant");
+    let mut command = Command::new(HARNESS);
+    command
+        .arg("worker")
+        .arg(&child_record)
+        .arg(&descendant_record);
+    let mut child = gameplay
+        .spawn_interruptible(
+            command.get_program(),
+            command.get_args(),
+            runtime::RuntimeStdout::Null,
+            &|| Ok(()),
+        )
+        .unwrap();
+    let root = Process::read(&child_record);
+    let descendant = Process::read(&descendant_record);
+    assert_eq!(root.pid, child.id());
+    assert!(child.stdin.is_none() && child.stdout.is_none() && child.stderr.is_some());
+    assert!(!gameplay.tree_retired(&mut child).unwrap());
+
+    gameplay.begin_tree_retirement(&mut child).unwrap();
+    assert!(
+        runtime::confirm_retirement(Instant::now() + Duration::from_secs(10), || {
+            gameplay.tree_retired(&mut child)
+        }),
+        "gameplay tree retirement was not confirmed"
+    );
+    // Confirmation itself must imply both exits; do not wait for fixture cleanup.
+    for process in [&root, &descendant] {
+        assert!(!process.alive(), "gameplay pid={} survived", process.pid);
+        assert!(TcpListener::bind(("127.0.0.1", process.port)).is_ok());
+        #[cfg(target_os = "linux")]
+        assert!(
+            process.reaped(),
+            "gameplay pid={} was not reaped",
+            process.pid
+        );
+    }
+    for (_, process) in &services {
+        process.assert_serving();
+    }
+    assert!(external_child.child.try_wait().unwrap().is_none());
+    external.assert_serving();
+    TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(3)).unwrap();
+
+    for (mut child, _observed) in services {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[test]
 fn owned_child_exit_crash_and_restart_are_reaped() {
     let owner = runtime::RuntimeOwner::new().unwrap();
     for abrupt in [false, true] {

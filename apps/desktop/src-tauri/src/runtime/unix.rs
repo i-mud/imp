@@ -52,6 +52,17 @@ impl RuntimeOwner {
         self.spawn_with_stdin(program, args, stdout, false, None)
     }
 
+    pub(crate) fn spawn_interruptible<'a>(
+        &self,
+        program: &'a OsStr,
+        args: impl IntoIterator<Item = &'a OsStr>,
+        stdout: RuntimeStdout,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<OwnedChild> {
+        check()?;
+        self.spawn_with_stdin(program, args, stdout, false, Some(check))
+    }
+
     #[cfg(feature = "runtime-acceptance")]
     #[allow(dead_code)] // Used by the acceptance harness's copy of this module.
     pub fn spawn_duplex<'a>(
@@ -72,12 +83,12 @@ impl RuntimeOwner {
         self.spawn_with_stdin(program, args, RuntimeStdout::Piped, true, Some(check))
     }
 
-    pub(crate) fn begin_diagnostic_retirement(&self, child: &mut OwnedChild) -> io::Result<()> {
+    pub(crate) fn begin_tree_retirement(&self, child: &mut OwnedChild) -> io::Result<()> {
         child.lifetime.take();
         Ok(())
     }
 
-    pub(crate) fn diagnostic_retired(&self, child: &mut OwnedChild) -> io::Result<bool> {
+    pub(crate) fn tree_retired(&self, child: &mut OwnedChild) -> io::Result<bool> {
         child.try_wait().map(|status| status.is_some())
     }
 
@@ -89,6 +100,7 @@ impl RuntimeOwner {
         pipe_stdin: bool,
         check: Option<&dyn Fn() -> io::Result<()>>,
     ) -> io::Result<OwnedChild> {
+        let diagnostic = pipe_stdin && check.is_some();
         let executable = env::current_exe()?;
         let (mut control_reader, control_writer) = UnixStream::pair()?;
         control_reader.set_read_timeout(Some(if check.is_some() {
@@ -186,7 +198,7 @@ impl RuntimeOwner {
                 File::from_raw_fd(guardian.stderr.take().expect("piped stderr").into_raw_fd())
             };
             (
-                read_start(&mut control_reader, check),
+                read_start(&mut control_reader, check, diagnostic),
                 lifetime,
                 stdout,
                 stderr,
@@ -219,7 +231,7 @@ impl RuntimeOwner {
             }
         };
 
-        if check.is_none() {
+        if !diagnostic {
             eprintln!(
                 "imp: runtime owner guardian pid={} child pid={child_pid}",
                 guardian.id()
@@ -443,7 +455,7 @@ fn run_guardian(
         });
     }
 
-    if stdin_fd.is_some() && lifetime_closed_before_spawn(libc::STDIN_FILENO) {
+    if lifetime_closed_before_spawn(libc::STDIN_FILENO) {
         return GuardianOutcome::NoChild;
     }
     let child = match runtime.spawn() {
@@ -746,6 +758,7 @@ fn write_start_ok(control: &mut File, child_pid: u32) -> io::Result<()> {
 fn read_start(
     control: &mut impl Read,
     check: Option<&dyn Fn() -> io::Result<()>>,
+    diagnostic: bool,
 ) -> io::Result<u32> {
     let mut record = [0; 5];
     if let Some(check) = check {
@@ -772,7 +785,7 @@ fn read_start(
         CONTROL_OK => Ok(u32::from_le_bytes(record[1..].try_into().unwrap())),
         CONTROL_ERROR | CONTROL_EXEC_ERROR => {
             let code = i32::from_le_bytes(record[1..].try_into().unwrap());
-            if check.is_some()
+            if diagnostic
                 && record[0] == CONTROL_EXEC_ERROR
                 && matches!(
                     code,
@@ -848,22 +861,27 @@ mod tests {
     #[test]
     fn panic_during_guardian_startup_keeps_the_original_guardian() {
         let executable = env::current_exe().unwrap();
-        let calls = std::cell::Cell::new(0);
-        let check = || {
-            calls.set(calls.get() + 1);
-            // After the two pre-spawn checks, the guardian is already owned.
-            assert!(calls.get() < 3, "injected failure during startup read");
-            Ok(())
-        };
-        let Err(error) = RuntimeOwner::new().unwrap().spawn_duplex_interruptible(
-            executable.as_os_str(),
-            [OsStr::new("--list")],
-            &check,
-        ) else {
-            panic!("startup panic was treated as normal");
-        };
-        let mut evidence = error.downcast::<StartupRetirementUnconfirmed>().unwrap();
-        evidence._guardian.wait().unwrap();
+        let owner = RuntimeOwner::new().unwrap();
+        for duplex in [false, true] {
+            let calls = std::cell::Cell::new(0);
+            let check = || {
+                calls.set(calls.get() + 1);
+                // After the two pre-spawn checks, the guardian is already owned.
+                assert!(calls.get() < 3, "injected failure during startup read");
+                Ok(())
+            };
+            let args = [OsStr::new("--list")];
+            let start = if duplex {
+                owner.spawn_duplex_interruptible(executable.as_os_str(), args, &check)
+            } else {
+                owner.spawn_interruptible(executable.as_os_str(), args, RuntimeStdout::Null, &check)
+            };
+            let Err(error) = start else {
+                panic!("startup panic was treated as normal");
+            };
+            let mut evidence = error.downcast::<StartupRetirementUnconfirmed>().unwrap();
+            evidence._guardian.wait().unwrap();
+        }
     }
 
     #[test]

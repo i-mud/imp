@@ -11,6 +11,7 @@
 //! handed to a Svelte component as SSH argv, a PID, or a raw process error.
 
 use std::collections::VecDeque;
+use std::io;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::runtime::{OwnedChild as Child, RuntimeOwner, RuntimeStdout};
+use crate::runtime::{confirm_retirement, OwnedChild as Child, RuntimeOwner, RuntimeStdout};
 use crate::tunnel_config::ManagedDestination;
 
 pub const NODE_PORT: u16 = 8787;
@@ -38,6 +39,10 @@ const HEALTH_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on what an unknown listener can make this process read.
 const HEALTH_RESPONSE_BYTES: usize = 4096;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+const ATTEMPT_RETIREMENT: Duration = Duration::from_secs(1);
+// Allows an in-flight port watch (health response and two connect probes)
+// or interruptible startup to finish, plus the attempt cleanup budget.
+const ROUTE_RETIREMENT: Duration = Duration::from_secs(4);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// How often an occupied local port is re-probed while managed mode waits
 /// for it: slow enough not to busy-loop, quick enough that a vanished relay
@@ -76,26 +81,67 @@ pub struct TunnelStatus {
     pub diagnostic: TunnelDiagnostic,
 }
 
-/// Owns at most one SSH child. Never signals a process it did not spawn.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retirement {
+    Confirmed,
+    Unconfirmed,
+}
+
+/// Owns one worker. Each attempt has an exclusive native process container;
+/// no retry can start before the previous attempt has retired.
 pub struct TunnelSupervisor {
+    control: Arc<WorkerControl>,
+    worker: Mutex<Worker>,
+}
+
+type WorkerThread = thread::JoinHandle<Result<(), RetirementEvidence>>;
+
+enum Worker {
+    Absent,
+    Running(WorkerThread),
+    Retired,
+    Unconfirmed {
+        _thread: Option<WorkerThread>,
+        _evidence: Option<RetirementEvidence>,
+    },
+}
+
+struct WorkerControl {
     status: Mutex<TunnelStatus>,
-    child: Mutex<Option<Child>>,
-    stop: Arc<AtomicBool>,
-    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    stop: AtomicBool,
+}
+
+enum RetirementEvidence {
+    Attempt {
+        _attempt: Box<Attempt>,
+    },
+    #[cfg(unix)]
+    Startup {
+        _error: crate::runtime::StartupRetirementUnconfirmed,
+    },
+}
+
+struct Attempt {
+    owner: RuntimeOwner,
+    child: Child,
+    stderr: Option<thread::JoinHandle<()>>,
 }
 
 impl TunnelSupervisor {
+    fn new(diagnostic: TunnelDiagnostic) -> Arc<Self> {
+        Arc::new(Self {
+            control: Arc::new(WorkerControl {
+                status: Mutex::new(TunnelStatus { diagnostic }),
+                stop: AtomicBool::new(false),
+            }),
+            worker: Mutex::new(Worker::Absent),
+        })
+    }
+
     /// No SSH transport is active. Used by Local mode, where node
     /// supervision is owned separately.
     pub fn inactive() -> Arc<Self> {
-        Arc::new(Self {
-            status: Mutex::new(TunnelStatus {
-                diagnostic: TunnelDiagnostic::External,
-            }),
-            child: Mutex::new(None),
-            stop: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
-        })
+        Self::new(TunnelDiagnostic::External)
     }
 
     /// External/manual mode: Imp owns no process. Kept for compatibility.
@@ -107,14 +153,7 @@ impl TunnelSupervisor {
     /// Direct WSS mode: Imp owns no SSH process or local forward.
     pub fn direct() -> Arc<Self> {
         eprintln!("imp: direct WSS mode; no SSH child");
-        Arc::new(Self {
-            status: Mutex::new(TunnelStatus {
-                diagnostic: TunnelDiagnostic::Direct,
-            }),
-            child: Mutex::new(None),
-            stop: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
-        })
+        Self::new(TunnelDiagnostic::Direct)
     }
 
     /// Managed mode: spawn and supervise `ssh` in the background. Imp
@@ -123,21 +162,10 @@ impl TunnelSupervisor {
     /// the worker takes the forward over only once that endpoint is gone and
     /// the port is free again. An unrelated listener at startup is a refusal:
     /// no child, no supervision.
-    pub fn managed(
-        destination: ManagedDestination,
-        local_port: u16,
-        owner: Arc<RuntimeOwner>,
-    ) -> Arc<Self> {
-        let supervisor = Arc::new(Self {
-            status: Mutex::new(TunnelStatus {
-                diagnostic: TunnelDiagnostic::Reconnecting,
-            }),
-            child: Mutex::new(None),
-            stop: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
-        });
+    pub fn managed(destination: ManagedDestination, local_port: u16) -> Arc<Self> {
+        let supervisor = Self::new(TunnelDiagnostic::Reconnecting);
         if matches!(&destination, ManagedDestination::Alias(alias) if alias.trim().is_empty()) {
-            supervisor.set_diagnostic(TunnelDiagnostic::SshUnavailable);
+            supervisor.control.publish(TunnelDiagnostic::SshUnavailable);
             eprintln!("imp: managed tunnel requires a non-empty sshTarget");
             return supervisor;
         }
@@ -145,103 +173,197 @@ impl TunnelSupervisor {
         if probe_relay_healthz(local_port) {
             // Classified here so the diagnostic is already accurate when this
             // returns; the worker re-probes and owns it from then on.
-            supervisor.set_diagnostic(TunnelDiagnostic::ExternalPortInUse);
+            supervisor
+                .control
+                .publish(TunnelDiagnostic::ExternalPortInUse);
         } else if probe_open(local_port) {
-            supervisor.set_diagnostic(TunnelDiagnostic::LocalPortUnavailable);
+            supervisor
+                .control
+                .publish(TunnelDiagnostic::LocalPortUnavailable);
             eprintln!("imp: local port 127.0.0.1:{local_port} is unavailable");
             return supervisor;
         }
 
-        let worker_ref = Arc::clone(&supervisor);
-        let stop = Arc::clone(&supervisor.stop);
-        let handle = thread::spawn(move || worker_ref.run(destination, local_port, stop, owner));
-        *supervisor.worker.lock() = Some(handle);
+        if let Err(error) = supervisor.start_worker(move |control| {
+            control.run(local_port, || {
+                let command = ssh_command(&destination, local_port);
+                Attempt::spawn(&command, control)
+            })
+        }) {
+            eprintln!("imp: failed to start SSH supervisor: {error}");
+            supervisor.control.publish(TunnelDiagnostic::SshUnavailable);
+        }
         supervisor
     }
 
     pub fn status(&self) -> TunnelStatus {
-        self.status.lock().clone()
+        self.control.status.lock().clone()
     }
 
     /// Reflects a live switch between routes for which Imp owns no SSH
     /// process. A Managed supervisor is replaced only by restarting Imp.
     pub fn select_unowned(&self, direct: bool) {
-        debug_assert!(self.worker.lock().is_none() && self.child.lock().is_none());
-        self.set_diagnostic(if direct {
+        debug_assert!(matches!(*self.worker.lock(), Worker::Absent));
+        self.control.publish(if direct {
             TunnelDiagnostic::Direct
         } else {
             TunnelDiagnostic::External
         });
     }
 
-    /// Terminates the child this supervisor owns, if any, and joins its
-    /// worker thread. Idempotent; a no-op on an external-mode instance, and
-    /// on a managed instance that never started a worker (an unrelated
-    /// listener already held the local port at construction) - neither case
-    /// owns anything to report as newly `Down`.
-    pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(mut child) = self.child.lock().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.worker.lock().take() {
-            let _ = handle.join();
-            self.set_diagnostic(TunnelDiagnostic::Down);
-        }
+    fn start_worker(
+        &self,
+        run: impl FnOnce(&WorkerControl) -> Result<(), RetirementEvidence> + Send + 'static,
+    ) -> io::Result<()> {
+        let control = Arc::clone(&self.control);
+        let handle = thread::Builder::new()
+            .name("imp-ssh".into())
+            .spawn(move || {
+                let result = run(&control);
+                if result.is_err() {
+                    control.publish(TunnelDiagnostic::SshUnavailable);
+                    eprintln!("imp: managed SSH retirement could not be confirmed");
+                }
+                result
+            })?;
+        *self.worker.lock() = Worker::Running(handle);
+        Ok(())
     }
 
-    fn set_diagnostic(&self, diagnostic: TunnelDiagnostic) {
-        self.status.lock().diagnostic = diagnostic;
+    pub fn shutdown(&self) -> Retirement {
+        self.shutdown_until(Instant::now() + ROUTE_RETIREMENT)
+    }
+
+    fn shutdown_until(&self, deadline: Instant) -> Retirement {
+        self.request_stop();
+        if confirm_retirement(deadline, || {
+            let mut worker = self.worker.lock();
+            match &*worker {
+                Worker::Absent | Worker::Retired => return Ok(true),
+                Worker::Unconfirmed { .. } => {
+                    return Err(io::Error::other("managed SSH retirement unconfirmed"));
+                }
+                Worker::Running(handle) if !handle.is_finished() => return Ok(false),
+                Worker::Running(_) => {}
+            }
+            let Worker::Running(handle) = std::mem::replace(&mut *worker, Worker::Retired) else {
+                unreachable!()
+            };
+            match handle.join() {
+                Ok(Ok(())) => {
+                    self.control.status.lock().diagnostic = TunnelDiagnostic::Down;
+                    Ok(true)
+                }
+                outcome => {
+                    *worker = Worker::Unconfirmed {
+                        _thread: None,
+                        _evidence: outcome.ok().and_then(Result::err),
+                    };
+                    Err(io::Error::other("managed SSH retirement unconfirmed"))
+                }
+            }
+        }) {
+            return Retirement::Confirmed;
+        }
+
+        let mut worker = self.worker.lock();
+        match &mut *worker {
+            Worker::Absent | Worker::Retired => return Retirement::Confirmed,
+            Worker::Unconfirmed { .. } => {}
+            Worker::Running(_) => {
+                let Worker::Running(handle) = std::mem::replace(&mut *worker, Worker::Retired)
+                else {
+                    unreachable!()
+                };
+                *worker = Worker::Unconfirmed {
+                    _thread: Some(handle),
+                    _evidence: None,
+                };
+            }
+        }
+        self.control.status.lock().diagnostic = TunnelDiagnostic::SshUnavailable;
+        Retirement::Unconfirmed
+    }
+
+    fn request_stop(&self) {
+        self.control.stop.store(true, Ordering::Release);
+        if let Worker::Running(handle) = &*self.worker.lock() {
+            handle.thread().unpark();
+        }
+    }
+}
+
+impl Drop for TunnelSupervisor {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
+impl WorkerControl {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn check_running(&self) -> io::Result<()> {
+        if self.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    fn publish(&self, diagnostic: TunnelDiagnostic) {
+        let mut status = self.status.lock();
+        if !self.stopped() {
+            status.diagnostic = diagnostic;
+        }
     }
 
     fn run(
-        self: Arc<Self>,
-        destination: ManagedDestination,
+        &self,
         local_port: u16,
-        stop: Arc<AtomicBool>,
-        owner: Arc<RuntimeOwner>,
-    ) {
+        spawn: impl Fn() -> io::Result<Attempt>,
+    ) -> Result<(), RetirementEvidence> {
         let mut backoff = INITIAL_BACKOFF;
-        while !stop.load(Ordering::SeqCst) {
-            self.await_free_local_port(local_port, &stop);
-            if stop.load(Ordering::SeqCst) {
-                return;
+        while !self.stopped() {
+            self.await_free_local_port(local_port);
+            if self.stopped() {
+                break;
             }
-            self.set_diagnostic(TunnelDiagnostic::Reconnecting);
+            self.publish(TunnelDiagnostic::Reconnecting);
             eprintln!("imp: SSH tunnel starting on 127.0.0.1:{local_port}");
 
-            match spawn_ssh(&destination, local_port, &owner) {
-                Ok(mut child) => {
-                    if wait_for_ready(&mut child, local_port, &stop) {
+            match spawn() {
+                Ok(mut attempt) => {
+                    let ready = self.wait_for_ready(&mut attempt.child, local_port);
+                    if ready {
                         eprintln!("imp: SSH tunnel established");
                         backoff = INITIAL_BACKOFF;
-                        self.set_diagnostic(TunnelDiagnostic::Live);
-                        *self.child.lock() = Some(child);
-                        self.wait_for_exit_or_stop(&stop);
-                        if stop.load(Ordering::SeqCst) {
-                            return;
+                        self.publish(TunnelDiagnostic::Live);
+                        while !self.stopped() && matches!(attempt.child.try_wait(), Ok(None)) {
+                            self.pause(POLL_INTERVAL);
                         }
-                        eprintln!("imp: SSH tunnel exited");
-                    } else {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        self.set_diagnostic(TunnelDiagnostic::SshUnavailable);
                     }
+                    self.publish(TunnelDiagnostic::SshUnavailable);
+                    attempt.retire()?;
                 }
                 Err(error) => {
-                    eprintln!("imp: SSH tunnel failed to start: {error}");
-                    self.set_diagnostic(TunnelDiagnostic::SshUnavailable);
+                    #[cfg(unix)]
+                    let error =
+                        match error.downcast::<crate::runtime::StartupRetirementUnconfirmed>() {
+                            Ok(error) => return Err(RetirementEvidence::Startup { _error: error }),
+                            Err(error) => error,
+                        };
+                    if !self.stopped() {
+                        eprintln!("imp: SSH tunnel failed to start: {error}");
+                        self.publish(TunnelDiagnostic::SshUnavailable);
+                    }
                 }
             }
 
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            eprintln!("imp: reconnecting SSH tunnel in {backoff:?}");
-            sleep_unless_stopped(backoff, &stop);
+            self.pause(backoff);
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
+        Ok(())
     }
 
     /// Holds the forward back for as long as another process owns the local
@@ -255,9 +377,9 @@ impl TunnelSupervisor {
     /// Each cycle classifies the port once and then applies a single
     /// diagnostic transition, so a healthy adopted endpoint can never be
     /// published as a conflict in passing.
-    fn await_free_local_port(&self, local_port: u16, stop: &AtomicBool) {
+    fn await_free_local_port(&self, local_port: u16) {
         let mut reported: Option<LocalPortState> = None;
-        while !stop.load(Ordering::SeqCst) {
+        while !self.stopped() {
             let state = classify_local_port(local_port);
             let previous = reported.replace(state);
             let changed = previous != Some(state);
@@ -266,13 +388,13 @@ impl TunnelSupervisor {
                     if changed {
                         eprintln!("imp: using existing Imp relay on 127.0.0.1:{local_port}");
                     }
-                    self.set_diagnostic(TunnelDiagnostic::ExternalPortInUse);
+                    self.publish(TunnelDiagnostic::ExternalPortInUse);
                 }
                 LocalPortState::Foreign => {
                     if changed {
                         eprintln!("imp: local port 127.0.0.1:{local_port} is unavailable");
                     }
-                    self.set_diagnostic(TunnelDiagnostic::LocalPortUnavailable);
+                    self.publish(TunnelDiagnostic::LocalPortUnavailable);
                 }
                 LocalPortState::Free => {
                     if previous.is_some() {
@@ -281,34 +403,34 @@ impl TunnelSupervisor {
                     return;
                 }
             }
-            sleep_unless_stopped(PORT_WATCH_INTERVAL, stop);
+            self.pause(PORT_WATCH_INTERVAL);
         }
     }
 
-    /// Blocks until the owned child exits on its own, or `shutdown()` takes
-    /// and kills it. Polling `try_wait()` is the boring, portable choice:
-    /// `Child` exposes no readiness primitive to block on across platforms.
-    fn wait_for_exit_or_stop(&self, stop: &AtomicBool) {
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                if let Some(mut child) = self.child.lock().take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return;
+    /// A loopback connection while the child is alive is readiness evidence,
+    /// not attribution of the listener or any gameplay connection to ssh.
+    fn wait_for_ready(&self, child: &mut Child, local_port: u16) -> bool {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while !self.stopped() && Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return false;
             }
-            let exited = {
-                let mut guard = self.child.lock();
-                match guard.as_mut() {
-                    Some(child) => !matches!(child.try_wait(), Ok(None)),
-                    None => true,
-                }
-            };
-            if exited {
-                self.child.lock().take();
-                return;
+            if probe_open(local_port) {
+                return true;
             }
-            thread::sleep(POLL_INTERVAL);
+            self.pause(POLL_INTERVAL);
+        }
+        false
+    }
+
+    fn pause(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while !self.stopped() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            thread::park_timeout(left);
         }
     }
 }
@@ -359,6 +481,9 @@ fn probe_healthz_json(local_port: u16) -> Option<serde_json::Value> {
     };
 
     let deadline = Instant::now() + HEALTH_RESPONSE_TIMEOUT;
+    stream
+        .set_write_timeout(Some(HEALTH_RESPONSE_TIMEOUT))
+        .ok()?;
     let request = format!(
         "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{local_port}\r\nConnection: close\r\n\r\n"
     );
@@ -491,23 +616,56 @@ pub(crate) fn ssh_destination_args(command: &mut Command, destination: &ManagedD
     command.arg("--").arg(host);
 }
 
-fn spawn_ssh(
-    destination: &ManagedDestination,
-    local_port: u16,
-    owner: &RuntimeOwner,
-) -> std::io::Result<Child> {
-    let command = ssh_command(destination, local_port);
-    let mut child = owner.spawn(
-        command.get_program(),
-        command.get_args(),
-        RuntimeStdout::Null,
-    )?;
-    eprintln!("imp: owned SSH pid={}", child.id());
-
-    if let Some(stderr) = child.stderr.take() {
-        thread::spawn(move || drain_stderr(stderr));
+impl Attempt {
+    fn spawn(command: &Command, control: &WorkerControl) -> io::Result<Self> {
+        let owner = RuntimeOwner::new()?;
+        let mut child = owner.spawn_interruptible(
+            command.get_program(),
+            command.get_args(),
+            RuntimeStdout::Null,
+            &|| control.check_running(),
+        )?;
+        eprintln!("imp: owned SSH pid={}", child.id());
+        let stderr = child.stderr.take().and_then(|pipe| {
+            thread::Builder::new()
+                .name("imp-ssh-stderr".into())
+                .spawn(move || drain_stderr(pipe))
+                .ok()
+        });
+        Ok(Self {
+            owner,
+            child,
+            stderr,
+        })
     }
-    Ok(child)
+
+    fn retire(mut self) -> Result<(), RetirementEvidence> {
+        let deadline = Instant::now() + ATTEMPT_RETIREMENT;
+        let retired = if matches!(self.owner.tree_retired(&mut self.child), Ok(true)) {
+            true
+        } else if self.owner.begin_tree_retirement(&mut self.child).is_ok() {
+            confirm_retirement(deadline, || self.owner.tree_retired(&mut self.child))
+        } else {
+            matches!(self.owner.tree_retired(&mut self.child), Ok(true))
+        };
+        if retired
+            && confirm_retirement(deadline, || {
+                Ok(self
+                    .stderr
+                    .as_ref()
+                    .is_none_or(thread::JoinHandle::is_finished))
+            })
+        {
+            if let Some(stderr) = self.stderr.take() {
+                let _ = stderr.join();
+            }
+            Ok(())
+        } else {
+            Err(RetirementEvidence::Attempt {
+                _attempt: Box::new(self),
+            })
+        }
+    }
 }
 
 /// Drains the entire pipe so OpenSSH can never block on stderr, retaining
@@ -532,35 +690,6 @@ fn drain_stderr(mut stderr: std::fs::File) {
     let bytes = tail.into_iter().collect::<Vec<_>>();
     for line in String::from_utf8_lossy(&bytes).lines() {
         eprintln!("imp: ssh: {line}");
-    }
-}
-
-/// Polls for the forwarded port becoming reachable, bailing out immediately
-/// if the child exits first (e.g. `ExitOnForwardFailure=yes` firing).
-fn wait_for_ready(child: &mut Child, local_port: u16, stop: &AtomicBool) -> bool {
-    let deadline = Instant::now() + READY_TIMEOUT;
-    while Instant::now() < deadline {
-        if stop.load(Ordering::SeqCst) {
-            return false;
-        }
-        if !matches!(child.try_wait(), Ok(None)) {
-            return false;
-        }
-        if probe_open(local_port) {
-            return true;
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
-    false
-}
-
-fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        thread::sleep(POLL_INTERVAL.min(duration));
     }
 }
 
@@ -645,8 +774,6 @@ mod tests {
         let supervisor = TunnelSupervisor::direct();
 
         assert_eq!(supervisor.status().diagnostic, TunnelDiagnostic::Direct);
-        assert!(supervisor.child.lock().is_none());
-        assert!(supervisor.worker.lock().is_none());
 
         supervisor.shutdown();
 
@@ -666,13 +793,12 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("unreachable-alias-for-test".into()),
             port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
         let status = supervisor.status();
 
         assert_eq!(status.diagnostic, TunnelDiagnostic::LocalPortUnavailable);
         assert!(
-            supervisor.worker.lock().is_none(),
+            matches!(*supervisor.worker.lock(), Worker::Absent),
             "no child should have been spawned"
         );
         supervisor.shutdown();
@@ -820,7 +946,6 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             relay.port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
 
         assert_eq!(
@@ -832,10 +957,6 @@ mod tests {
             supervisor.status().diagnostic,
             TunnelDiagnostic::ExternalPortInUse,
             "a healthy endpoint stays adopted across watch cycles"
-        );
-        assert!(
-            supervisor.child.lock().is_none(),
-            "an adopted endpoint is never owned as a child"
         );
         assert!(
             probe_relay_healthz(relay.port),
@@ -915,7 +1036,6 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             relay.port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
         assert_eq!(
             supervisor.status().diagnostic,
@@ -930,19 +1050,8 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        let started = Instant::now();
-        supervisor.shutdown();
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed <= Duration::from_secs(3),
-            "shutdown must stay within the health-response bound, took {elapsed:?}"
-        );
+        assert_eq!(supervisor.shutdown(), Retirement::Confirmed);
         assert_eq!(supervisor.status().diagnostic, TunnelDiagnostic::Down);
-        assert!(
-            supervisor.child.lock().is_none(),
-            "no owned SSH child may remain"
-        );
         assert!(
             TcpStream::connect(("127.0.0.1", relay.port)).is_ok(),
             "the external listener must be left running"
@@ -962,7 +1071,6 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             relay.port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
 
         let deadline = Instant::now() + PORT_WATCH_INTERVAL * 2;
@@ -974,7 +1082,6 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(supervisor.child.lock().is_none());
 
         supervisor.shutdown();
     }
@@ -985,7 +1092,6 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             relay.port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
         assert_eq!(
             supervisor.status().diagnostic,
@@ -1017,7 +1123,6 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             relay.port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
         assert_eq!(
             supervisor.status().diagnostic,
@@ -1038,10 +1143,6 @@ mod tests {
             "an occupied port never becomes ours"
         );
         assert!(
-            supervisor.child.lock().is_none(),
-            "nothing may be spawned over a port another process owns"
-        );
-        assert!(
             TcpStream::connect(("127.0.0.1", relay.port)).is_ok(),
             "the owning listener must be left alone"
         );
@@ -1055,23 +1156,15 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             relay.port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
         assert_eq!(
             supervisor.status().diagnostic,
             TunnelDiagnostic::ExternalPortInUse
         );
 
-        let started = Instant::now();
-        supervisor.shutdown();
-        supervisor.shutdown(); // must not panic or hang on a second call
-
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "shutdown must not wait out a watch interval"
-        );
+        assert_eq!(supervisor.shutdown(), Retirement::Confirmed);
+        assert_eq!(supervisor.shutdown(), Retirement::Confirmed);
         assert_eq!(supervisor.status().diagnostic, TunnelDiagnostic::Down);
-        assert!(supervisor.child.lock().is_none());
         assert!(
             probe_relay_healthz(relay.port),
             "shutdown must not touch the external endpoint"
@@ -1090,7 +1183,6 @@ mod tests {
         let supervisor = TunnelSupervisor::managed(
             ManagedDestination::Alias("definitely-not-a-configured-host".into()),
             port,
-            Arc::new(RuntimeOwner::new().unwrap()),
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1111,38 +1203,92 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_terminates_the_owned_child_reports_down_and_is_idempotent() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+    fn retirement_fences_startup_and_late_status() {
+        gated_startup(false);
+    }
 
-        let supervisor = TunnelSupervisor::managed(
-            ManagedDestination::Alias("definitely-not-a-configured-host".into()),
-            port,
-            Arc::new(RuntimeOwner::new().unwrap()),
+    #[test]
+    fn timeout_latches_even_after_the_original_worker_stops() {
+        gated_startup(true);
+    }
+
+    #[test]
+    fn retirement_interrupts_backoff_before_the_next_attempt() {
+        let supervisor = TunnelSupervisor::new(TunnelDiagnostic::SshUnavailable);
+        let (entered, backing_off) = std::sync::mpsc::channel();
+        let (retried, attempts) = std::sync::mpsc::channel();
+        supervisor
+            .start_worker(move |control| {
+                entered.send(()).unwrap();
+                control.pause(MAX_BACKOFF);
+                if control.check_running().is_ok() {
+                    retried.send(()).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        backing_off.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(supervisor.shutdown(), Retirement::Confirmed);
+        assert_eq!(
+            attempts.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
-        thread::sleep(Duration::from_millis(200));
+    }
 
-        supervisor.shutdown();
-        supervisor.shutdown(); // must not panic or hang on a second call
+    fn gated_startup(force_timeout: bool) {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
 
-        assert!(supervisor.child.lock().is_none());
-        assert_eq!(supervisor.status().diagnostic, TunnelDiagnostic::Down);
+        // Stand in for startup work before the platform's final cancellation
+        // check. The timeout case cannot finish until the test opens the gate.
+        let timeout = Duration::from_secs(5);
+        let supervisor = TunnelSupervisor::new(TunnelDiagnostic::Reconnecting);
+        let (entered, startup) = channel();
+        let (release, gate) = channel();
+        let (launched, launches) = channel();
+        supervisor
+            .start_worker(move |control| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(timeout).unwrap();
+                if control.check_running().is_ok() {
+                    launched.send(()).unwrap();
+                }
+                control.publish(TunnelDiagnostic::Live);
+                Ok(())
+            })
+            .unwrap();
+        startup.recv_timeout(timeout).unwrap();
+        supervisor.request_stop();
+        if force_timeout {
+            assert_eq!(
+                supervisor.shutdown_until(Instant::now()),
+                Retirement::Unconfirmed
+            );
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            launches.recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        let (expected, diagnostic) = if force_timeout {
+            (Retirement::Unconfirmed, TunnelDiagnostic::SshUnavailable)
+        } else {
+            (Retirement::Confirmed, TunnelDiagnostic::Down)
+        };
+        assert_eq!(supervisor.shutdown(), expected);
+        assert_eq!(supervisor.shutdown(), expected);
+        assert_eq!(supervisor.status().diagnostic, diagnostic);
     }
 
     #[test]
     fn managed_mode_rejects_an_empty_target_without_spawning() {
-        let supervisor = TunnelSupervisor::managed(
-            ManagedDestination::Alias("  ".into()),
-            SSH_FORWARD_PORT,
-            Arc::new(RuntimeOwner::new().unwrap()),
-        );
+        let supervisor =
+            TunnelSupervisor::managed(ManagedDestination::Alias("  ".into()), SSH_FORWARD_PORT);
 
         assert_eq!(
             supervisor.status().diagnostic,
             TunnelDiagnostic::SshUnavailable
         );
-        assert!(supervisor.worker.lock().is_none());
+        assert!(matches!(*supervisor.worker.lock(), Worker::Absent));
     }
 
     #[test]

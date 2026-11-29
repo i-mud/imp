@@ -133,7 +133,7 @@ fn run_command(
     })) {
         Ok(result) => result,
         Err(_) => {
-            let _ = owner.begin_diagnostic_retirement(&mut child);
+            let _ = owner.begin_tree_retirement(&mut child);
             None
         }
     };
@@ -159,8 +159,8 @@ fn retire(owner: &RuntimeOwner, child: &mut OwnedChild, deadline: Instant) -> bo
     retire_owned(
         child,
         deadline,
-        |child| owner.begin_diagnostic_retirement(child),
-        |child| owner.diagnostic_retired(child),
+        |child| owner.begin_tree_retirement(child),
+        |child| owner.tree_retired(child),
     )
 }
 
@@ -283,7 +283,7 @@ impl<'a> Duplex<'a> {
             if let Some(status) = self.child.try_wait()? {
                 // The Windows leader can exit before a descendant that holds its pipes.
                 self.retirement_started = Some(now);
-                self.owner.begin_diagnostic_retirement(self.child)?;
+                self.owner.begin_tree_retirement(self.child)?;
                 self.exit = Some(status);
             }
         }
@@ -607,7 +607,7 @@ mod tests {
                         Instant::now(),
                         |owned| {
                             assert_eq!(owned.id(), original_id);
-                            owner.begin_diagnostic_retirement(owned).unwrap();
+                            owner.begin_tree_retirement(owned).unwrap();
                             Ok(())
                         },
                         |owned| {
