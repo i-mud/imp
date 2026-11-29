@@ -10,6 +10,12 @@ public release versions.
 
 No changes yet.
 
+## [0.11.0] - 2026-11-29
+
+### Features
+
+- switch managed SSH connections without restarting ([2e82b1d](https://github.com/i-mud/imp/commit/2e82b1d3beb7e97af49adce2ad3f9a02950525a7))
+
 ## [0.10.0] - 2026-11-29
 
 ### Bug Fixes
