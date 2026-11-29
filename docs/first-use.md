@@ -24,17 +24,17 @@ From v0.8.0, Managed SSH's **Check connection** checks the entered login and
 remote relay without saving or changing the running HUD connection. It needs
 the same established host trust and noninteractive login, and it isn't one of
 the setup checkpoints above: it doesn't identify the gameplay route or your
-character. If you change a server login, still save, quit from the tray and
-reopen Imp, then confirm the intended character's vitals update in play.
-v0.7.0 instead uses the [terminal preflight](../deploy/ssh.md#terminal-preflight).
-Source builds after v0.9.0 apply Local, External SSH and Direct WSS changes
-with **Save and connect**, without a restart.
+character. Select **Save and connect** where offered, then confirm the
+intended character's vitals update. In published v0.10.0 server-login changes
+still require saving, quitting from the tray and reopening. Other routes
+already switch live in that release. v0.7.0 uses the
+[terminal preflight](../deploy/ssh.md#terminal-preflight).
 
 In either layout, hover over the status dot beside the character name:
 
 - **Connection saved** with a restart prompt: Quit Imp from the tray and
-  reopen it to use the saved connection. In source builds after v0.9.0 only a
-  first server login setup shows this; other first setups connect at once.
+  reopen it to use the saved connection. This is expected for first server
+  login setup in v0.10.0 and earlier.
 - **Connection settings unavailable:** Select **Review connection settings**.
   If Imp cannot read the configuration, see
   [configuration recovery](troubleshooting.md#connection-settings-are-unavailable).

@@ -4,7 +4,13 @@ import type { ActionSink } from './action/types.ts';
 import { MockStateSource } from './source/mock.ts';
 import { RelayStateSource } from './source/relay.ts';
 import type { StateSource } from './source/types.ts';
-import { loadConnectionConfig, type RuntimeConnectionConfig, watchConnectionDiagnostics } from './tunnel.ts';
+import {
+  loadConnectionConfig,
+  managedGameplayGuard,
+  type RouteIssue,
+  type RuntimeConnectionConfig,
+  watchConnectionDiagnostics,
+} from './tunnel.ts';
 
 const DEFAULT_RELAY_URL = 'ws://127.0.0.1:8787/state';
 
@@ -97,11 +103,17 @@ export function relayConnectionFromNative(
 }
 
 export type AppRuntime =
-  | { readonly source: StateSource; readonly actionSink: ActionSink; readonly setupState?: never }
+  | {
+      readonly source: StateSource;
+      readonly actionSink: ActionSink;
+      readonly setupState?: never;
+      readonly routeIssue?: never;
+    }
   | {
       readonly source?: never;
       readonly actionSink?: never;
       readonly setupState: 'unconfigured' | 'unavailable';
+      readonly routeIssue?: RouteIssue;
     };
 
 export async function createRuntimeClients(): Promise<AppRuntime> {
@@ -120,7 +132,10 @@ export async function createRuntimeClients(): Promise<AppRuntime> {
 
   const native = await loadConnectionConfig();
   if (native?.mode !== 'local' && native?.mode !== 'direct') {
-    return { setupState: native?.mode === 'unconfigured' ? 'unconfigured' : 'unavailable' };
+    return {
+      setupState: native?.mode === 'unconfigured' ? 'unconfigured' : 'unavailable',
+      ...(native?.routeIssue === undefined ? {} : { routeIssue: native.routeIssue }),
+    };
   }
 
   let connection: RelayConnection;
@@ -142,6 +157,7 @@ export async function createRuntimeClients(): Promise<AppRuntime> {
         }
       : {};
 
+  const guard = native.managedGameplay === true ? { canConnect: managedGameplayGuard() } : {};
   return {
     source: new RelayStateSource({
       url: connection.stateUrl,
@@ -152,10 +168,12 @@ export async function createRuntimeClients(): Promise<AppRuntime> {
       },
       ...authentication,
       ...diagnostic,
+      ...guard,
     }),
     actionSink: new RelayActionSink({
       url: actionUrlForStateUrl(connection.stateUrl),
       ...authentication,
+      ...guard,
     }),
   };
 }

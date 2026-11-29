@@ -133,8 +133,10 @@ export function setupManagedCheckBrowser() {
           fixture.saves++;
           const { generation, connect, update } = args;
           fixture.updates.push(JSON.parse(JSON.stringify(update)));
-          // The running route is Managed, so a page may only save; nothing can connect live.
-          if (generation !== 1 || connect !== false) throw new Error('Unexpected browser fixture save');
+          // This copy-only fixture simulates a save that does not activate or reload.
+          if (generation !== 1 || connect !== (running.mode !== update.mode || update.mode === 'direct')) {
+            throw new Error('Unexpected browser fixture save');
+          }
           if (fixture.failNextSave) {
             const error = fixture.failNextSave;
             fixture.failNextSave = null;

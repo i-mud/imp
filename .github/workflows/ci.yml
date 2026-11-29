@@ -117,6 +117,11 @@ jobs:
           managed_supervisor_retires_owned_tree -- --exact
       - run: python scripts/test-managed-check.py container apps/desktop/src-tauri/target/debug/runtime-ownership-harness
         timeout-minutes: 10
+      - name: Switch authenticated Managed gameplay relays
+        run: >-
+          uv run --locked --project services/relay python scripts/test-managed-switch.py
+          container apps/desktop/src-tauri/target/debug/runtime-ownership-harness
+        timeout-minutes: 5
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:

@@ -5,11 +5,13 @@
   import {
     cancelManagedConnection,
     checkManagedConnection,
-    connectsLive,
+    GAMEPLAY_RETIREMENT_UNCONFIRMED,
     managedCheckPending,
     managedCheckRestartRequired,
     MANAGED_CHECK_RESTART_MESSAGE,
+    managedGameplayRestartRequired,
     RETIREMENT_UNCONFIRMED,
+    ROUTE_ISSUE_MESSAGES,
     type ConnectionMode,
     type ConnectionSettings,
     type ConnectionSettingsState,
@@ -23,12 +25,14 @@
     settings,
     loadError,
     saveError,
+    reloadError = null,
     onsave,
     onclose,
   }: {
     settings: ConnectionSettingsState | null;
     loadError: string | null;
     saveError: string | null;
+    reloadError?: string | null;
     onsave: (update: ConnectionSettingsUpdate) => Promise<boolean>;
     onclose: () => void;
   } = $props();
@@ -114,12 +118,15 @@
     stored?.mode === 'direct' && stored.hasPairingToken && sameEndpoint(stored.remoteUrl, remoteUrl.trim()),
   );
   const codeDestination = $derived(parseConnectionCode(connectionCode));
-  const connecting = $derived(mode !== null && connectsLive(settings?.running ?? null, mode));
+  const routeIssue = $derived(
+    $managedGameplayRestartRequired ? GAMEPLAY_RETIREMENT_UNCONFIRMED : settings?.routeIssue,
+  );
+  const gameplayBlocked = $derived(routeIssue === GAMEPLAY_RETIREMENT_UNCONFIRMED);
   const checkBlocked = $derived(
-    checking || cancelRequested || $managedCheckPending || $managedCheckRestartRequired,
+    checking || cancelRequested || $managedCheckPending || $managedCheckRestartRequired || gameplayBlocked,
   );
   const checkStatus = $derived(
-    $managedCheckRestartRequired
+    $managedCheckRestartRequired || gameplayBlocked
       ? ''
       : checking
         ? 'Checking connection…'
@@ -226,7 +233,11 @@
       if (document.activeElement === cancelCheckButton) checkButton?.focus();
       activeCheck = null;
       checking = false;
-      if (result !== RETIREMENT_UNCONFIRMED && (!cancelRequested || result === 'cancelled')) {
+      if (
+        result !== RETIREMENT_UNCONFIRMED &&
+        result !== GAMEPLAY_RETIREMENT_UNCONFIRMED &&
+        (!cancelRequested || result === 'cancelled')
+      ) {
         checkResult = Object.hasOwn(CHECK_MESSAGES, result) ? result : 'connection_failed';
       }
       cancelRequested = false;
@@ -514,7 +525,7 @@
   <header class="dialog-titlebar" data-tauri-drag-region>
     <div class="dialog-title" data-tauri-drag-region>
       <h2 id="connection-dialog-title">Connection</h2>
-      <p>Saving connects right away, except server logins, which apply after restarting Imp.</p>
+      <p>Save your settings to connect to your MUD client.</p>
     </div>
 
     <button
@@ -530,6 +541,12 @@
   <div class="dialog-content">
     {#if $managedCheckRestartRequired}
       <p id="managed-check-restart-required" class="error" role="alert">{MANAGED_CHECK_RESTART_MESSAGE}</p>
+    {/if}
+    {#if routeIssue !== undefined}
+      <p id="connection-route-issue" class="error" role="alert">{ROUTE_ISSUE_MESSAGES[routeIssue]}</p>
+    {/if}
+    {#if reloadError !== null}
+      <p class="error" role="alert">{reloadError}</p>
     {/if}
     {#if loadError !== null}
       <p class="error" role="alert">{loadError}</p>
@@ -730,7 +747,9 @@
                 aria-disabled={checkBlocked || undefined}
                 aria-describedby={$managedCheckRestartRequired
                   ? 'managed-check-help managed-check-restart-required'
-                  : 'managed-check-help'}
+                  : gameplayBlocked
+                    ? 'managed-check-help connection-route-issue'
+                    : 'managed-check-help'}
                 onclick={() => void checkConnection()}>Check connection</button
               >
               {#if checking}
@@ -843,7 +862,7 @@
 
         {#if issue !== null}
           <p id="connection-field-error" class="error" role="alert">{issue.message}</p>
-        {:else if showSaveError && saveError !== null}
+        {:else if showSaveError && saveError !== null && !gameplayBlocked}
           <p class="error" role="alert">{saveError}</p>
         {/if}
 
@@ -881,7 +900,8 @@
               type="button"
               aria-describedby="discard-direct-warning"
               disabled={checkBlocked}
-              onclick={() => void save(true)}>Remove credentials and save</button
+              onclick={() => void save(true)}>Remove credentials and connect</button
+            >
             >
           {:else}
             <button
@@ -890,7 +910,7 @@
               type="submit"
               disabled={saving || mode === null || checkBlocked}
             >
-              {saving ? 'Saving…' : connecting ? 'Save and connect' : 'Save'}
+              {saving ? 'Saving…' : 'Save and connect'}
             </button>
           {/if}
           <button

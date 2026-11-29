@@ -56,26 +56,14 @@ fn switch(path: &Path, endpoint: &str) {
     check(before.is_ok(), "first page boot");
     let before = before.unwrap_or_else(|_| unreachable!());
 
-    let outcome = store.apply(
-        &check_state,
-        before.generation,
-        update.clone(),
-        true,
-        |_| {},
-    );
+    let outcome = store.apply(&check_state, before.generation, update.clone(), true);
     check(
         matches!(outcome, Ok(SaveOutcome::Activated { .. })),
         "the replacement route was not activated",
     );
     check(
         matches!(
-            store.apply(
-                &check_state,
-                before.generation,
-                update.clone(),
-                true,
-                |_| {}
-            ),
+            store.apply(&check_state, before.generation, update.clone(), true,),
             Ok(SaveOutcome::Stale)
         ),
         "the retired page could change settings",
@@ -100,9 +88,7 @@ fn switch(path: &Path, endpoint: &str) {
     );
     check(
         matches!(
-            store.apply(&check_state, after.generation, update, true, |_| {
-                panic!("equivalent route activated")
-            }),
+            store.apply(&check_state, after.generation, update, true),
             Ok(SaveOutcome::Unchanged { .. })
         ),
         "an equivalent save was not unchanged",

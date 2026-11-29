@@ -581,8 +581,12 @@ it.for<[string, string, string]>([
       .spyOn(tunnel, 'saveConnectionSettings')
       .mockResolvedValueOnce({ outcome: 'refused', error })
       .mockResolvedValueOnce({
-        outcome: 'restart_required',
-        settings: { running: external, saved: { ...external, ...updated }, pendingRestart: true },
+        outcome: 'unchanged',
+        settings: {
+          running: { ...external, ...updated },
+          saved: { ...external, ...updated },
+          pendingRestart: false,
+        },
       });
     mountHud('expanded');
     click(shortcut('Settings'));
@@ -595,17 +599,17 @@ it.for<[string, string, string]>([
     click(control('button[type="submit"]'));
     await waitForDomTransition(() => !!document.querySelector('button[type="submit"]:enabled'), signal);
     expect(control('.connection-dialog [role="alert"]').textContent).toBe(message);
-    expect(save).toHaveBeenCalledExactlyOnceWith(updated, false);
+    expect(save).toHaveBeenCalledExactlyOnceWith(updated, true);
     expect(document.querySelector('.connection-dialog .saved-message')).toBeNull();
     expect(control<HTMLInputElement>('input[name="ssh-target"]').value).toBe('avatar');
     click(control('button[type="submit"]'));
     await waitForDomTransition(() => !!document.querySelector('.connection-dialog .saved-message'), signal);
     expect(save.mock.calls).toEqual([
-      [updated, false],
-      [updated, false],
+      [updated, true],
+      [updated, true],
     ]);
     expect(control('.connection-dialog .saved-message').textContent).toContain(
-      'Saved, but not in use yet. Restart Imp',
+      'Saved. Imp is already using this connection.',
     );
   },
 );

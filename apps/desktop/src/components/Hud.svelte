@@ -34,17 +34,19 @@
   import { freshnessOf, type HudModel } from '../lib/hud/model.ts';
   import type { TextSourceListener } from '../lib/hud/store.svelte.ts';
   import {
-    connectsLive,
+    GAMEPLAY_RETIREMENT_UNCONFIRMED,
     loadConnectionSettings,
     managedCheckRestartRequired,
     MANAGED_CHECK_RESTART_MESSAGE,
+    managedGameplayRestartRequired,
     reloadPage,
     RETIREMENT_UNCONFIRMED,
     saveConnectionSettings,
-    type ConnectionMode,
+    ROUTE_ISSUE_MESSAGES,
     type ConnectionSettings,
     type ConnectionSettingsState,
     type ConnectionSettingsUpdate,
+    type RouteIssue,
   } from '../lib/tunnel.ts';
   import {
     loadDisplayMode,
@@ -69,6 +71,7 @@
   type HudProps =
     | {
         setupState?: undefined;
+        routeIssue?: never;
         model: HudModel;
         actionSink: ActionSink;
         subscribeText: (listener: TextSourceListener) => () => void;
@@ -76,6 +79,7 @@
       }
     | {
         setupState: 'unconfigured' | 'unavailable';
+        routeIssue?: RouteIssue | undefined;
         model?: never;
         actionSink?: never;
         subscribeText?: never;
@@ -91,7 +95,7 @@
   const ACTION_PENDING = 'Wait for the current action to finish, then save again.';
   const RELOAD_FAILED = 'Imp could not reload the HUD. Quit and reopen Imp.';
 
-  let { model, actionSink, subscribeText, setupState, consumer }: HudProps = $props();
+  let { model, actionSink, subscribeText, setupState, routeIssue, consumer }: HudProps = $props();
   // Set before a save that may replace the route; only a definitive refusal or unchanged route clears it.
   let routeChanging = false;
   let setupDismissed = $state(loadSetupDismissed());
@@ -117,6 +121,7 @@
   let connectionSettings = $state<ConnectionSettingsState | null>(null);
   let connectionLoadError = $state<string | null>(null);
   let connectionSaveError = $state<string | null>(null);
+  let connectionReloadError = $state<string | null>(null);
   let connectionDialogInvoker: HTMLButtonElement | null = null;
   const actionInvocation = $state<ActionInvocationState>({
     pendingActionId: null,
@@ -323,18 +328,33 @@
     );
   }
 
-  // Native code decides what activates; this only avoids pausing the consumer when nothing can change live.
-  function mayReplaceRoute(running: ConnectionSettings | null, mode: ConnectionMode): boolean {
-    return connectsLive(running, mode) && (running?.mode !== mode || mode === 'direct');
+  // Compare only redacted values whose equality is known; native owns validation and activation.
+  function mayReplaceRoute(running: ConnectionSettings | null, update: ConnectionSettingsUpdate): boolean {
+    if (running?.mode !== update.mode || connectionSettings?.routeIssue !== undefined) return true;
+    if (update.mode !== 'managed') return update.mode === 'direct';
+
+    const previous = running.sshDestination;
+    const next = update.sshDestination;
+    if (next === undefined) {
+      return (
+        previous !== undefined || update.sshTarget === undefined || running.sshTarget !== update.sshTarget
+      );
+    }
+    return (
+      previous === undefined ||
+      previous.host !== next.host ||
+      previous.username !== next.username ||
+      previous.port !== next.port
+    );
   }
 
   // The old consumer is retired before the page goes; the new page boots on the native running route.
-  function replacePage(): Promise<boolean> {
-    consumer?.suspend();
+  function replacePage(alreadySuspended: boolean): Promise<boolean> {
+    if (!alreadySuspended) consumer?.suspend();
     try {
       reloadPage();
     } catch {
-      connectionSaveError = RELOAD_FAILED;
+      connectionReloadError = RELOAD_FAILED;
     }
     return new Promise(() => {});
   }
@@ -348,7 +368,7 @@
     }
     if (routeChanging) return false;
     routeChanging = true;
-    const connect = mayReplaceRoute(connectionSettings?.running ?? null, update.mode);
+    const connect = mayReplaceRoute(connectionSettings?.running ?? null, update);
     if (connect) consumer?.suspend();
 
     let result;
@@ -356,12 +376,19 @@
       result = await saveConnectionSettings(update, connect);
     } catch {
       // The route may already have changed; never resume the old consumer on a guess.
-      if (connect) return replacePage();
+      if (connect) return replacePage(true);
       routeChanging = false;
       connectionSaveError = 'Could not save native connection settings.';
       return false;
     }
-    if (result.outcome === 'activated' || result.outcome === 'stale') return replacePage();
+    if (result.outcome === 'saved_not_activated') {
+      connectionSettings = { ...result.settings, routeIssue: result.error };
+      return replacePage(connect);
+    }
+    if (result.outcome === 'activated' || result.outcome === 'stale') return replacePage(connect);
+    if (result.outcome === 'refused' && result.error === GAMEPLAY_RETIREMENT_UNCONFIRMED) {
+      return replacePage(connect);
+    }
 
     if (connect) consumer?.resume();
     routeChanging = false;
@@ -373,6 +400,14 @@
 
     switch (result.error) {
       case RETIREMENT_UNCONFIRMED:
+        break;
+      case 'managed_port_occupied':
+      case 'replacement_unavailable':
+        connectionSaveError = ROUTE_ISSUE_MESSAGES[result.error];
+        break;
+      case 'save_in_progress':
+        connectionSaveError =
+          'Another connection save is in progress. Wait for it to finish, then try again.';
         break;
       case CONNECTION_FILE_UNREADABLE:
       case CONNECTION_FILE_CHANGED:
@@ -631,7 +666,11 @@
   <section class="empty-state" inert={exitInvoker !== null}>
     {#if setupState === 'unavailable'}
       <strong>Connection settings unavailable</strong>
-      <span>Review your settings to find out how to recover your connection.</span>
+      <span
+        >{routeIssue
+          ? ROUTE_ISSUE_MESSAGES[routeIssue]
+          : 'Review your settings to find out how to recover your connection.'}</span
+      >
       <div class="setup-controls">
         <button
           class="action-btn"
@@ -680,6 +719,10 @@
 {#snippet connectionCheckWarning()}
   {#if $managedCheckRestartRequired}
     <p class="connection-check-warning" role="alert">{MANAGED_CHECK_RESTART_MESSAGE}</p>
+  {:else if $managedGameplayRestartRequired && routeIssue !== GAMEPLAY_RETIREMENT_UNCONFIRMED}
+    <p class="connection-check-warning" role="alert">
+      {ROUTE_ISSUE_MESSAGES[GAMEPLAY_RETIREMENT_UNCONFIRMED]}
+    </p>
   {/if}
 {/snippet}
 
@@ -737,6 +780,7 @@
       settings={connectionSettings}
       loadError={connectionLoadError}
       saveError={connectionSaveError}
+      reloadError={connectionReloadError}
       onsave={setConnectionSettings}
       onclose={closeConnectionDialog}
     />

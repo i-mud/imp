@@ -20,10 +20,10 @@ Imp service does not require them to sign in.
    If switching from Direct, read the
    [credential-removal warning](../../deploy/direct-wss.md#existing-direct-credentials-and-recovery)
    before saving. If you haven't saved Local yet, select **Save and connect**
-   (with a published installer up to v0.9.0, **Save**). The newer button
-   switches the HUD to Local at once; with v0.9.0, use **Quit Imp** in the tray
-   and reopen Imp to apply a saved change. If Local is already in use, skip the
-   save. A change away from a server login still needs that restart.
+   (**Save** on older installers). Published v0.10.0 applies Local without a
+   restart except when switching away from Managed SSH. Quit and reopen Imp
+   when the saved connection is still pending. If Local is already in use,
+   skip the save.
 5. Enable GMCP in Mudlet and log into your MUD. Bring the intended profile to
    the foreground.
 6. Check that Imp shows your character and that your vitals visibly update

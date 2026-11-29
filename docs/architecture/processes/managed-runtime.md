@@ -399,8 +399,8 @@ lock, and no blocking process work runs under either lock.
 The node and gateway share the desktop's `RuntimeOwner` and keep their
 bundled sidecar resolution and argv. Each Managed SSH attempt owns a
 separate native process tree; the one-shot Managed check has separate
-ownership. Managed SSH uses the same foreground/nonpersistent OpenSSH
-policy. Changes to Managed SSH settings still apply on next start.
+ownership. Managed SSH keeps the same foreground/nonpersistent policy when
+saving and connecting live.
 
 The spawn API accepts executable, argv, and stdout policy rather than silently
 discarding `std::process::Command` settings. Runtime children inherit cwd and
@@ -476,8 +476,9 @@ port watch or interruptible startup plus attempt cleanup. Unconfirmed
 retirement latches even after a late worker exit. The supervisor retains the
 thread or ownership evidence when available; a panicked worker may have
 already unwound its handles, which is not proof of retirement. A retired
-supervisor is not reusable. These ownership changes do not enable live
-settings activation or prove forwarding-port ownership or destination.
+supervisor is not reusable. A live replacement waits for an available
+forwarding port and cannot adopt an observed conflicting listener. See
+[live route replacement](connection-lifecycle.md#live-route-replacement).
 
 ## Failure boundaries
 

@@ -20,6 +20,7 @@ interface RelayActionSinkOptions {
   readonly timeoutMs?: number;
   readonly webSocketFactory?: ActionWebSocketFactory;
   readonly authenticationToken?: string;
+  readonly canConnect?: () => Promise<boolean>;
 }
 
 export class RelayActionSink implements ActionSink {
@@ -30,12 +31,14 @@ export class RelayActionSink implements ActionSink {
   private readonly timeoutMs: number;
   private readonly factory: ActionWebSocketFactory;
   private readonly authenticationToken: string | undefined;
+  private readonly canConnect: (() => Promise<boolean>) | undefined;
 
   constructor(options: RelayActionSinkOptions) {
     this.url = options.url;
     this.timeoutMs = options.timeoutMs ?? 5_000;
     this.factory = options.webSocketFactory ?? ((url) => new WebSocket(url));
     this.authenticationToken = options.authenticationToken;
+    this.canConnect = options.canConnect;
   }
 
   send(context: StateContext, command: string): Promise<ActionResult> {
@@ -46,6 +49,16 @@ export class RelayActionSink implements ActionSink {
       });
     }
 
+    if (this.canConnect === undefined) return this.openSocket(context, command);
+
+    const unavailable = (): ActionResult => ({ status: 'rejected', detail: 'SSH tunnel unavailable.' });
+    return this.canConnect().then(
+      (allowed) => (allowed === true ? this.openSocket(context, command) : unavailable()),
+      unavailable,
+    );
+  }
+
+  private openSocket(context: StateContext, command: string): Promise<ActionResult> {
     const { promise, resolve } = Promise.withResolvers<ActionResult>();
     let socket: ActionWebSocket;
     try {

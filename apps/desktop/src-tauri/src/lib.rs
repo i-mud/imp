@@ -26,8 +26,19 @@ use tunnel_config::{
 /// diagnostics. Returns only a diagnostic enum - never ssh argv, a PID, or a
 /// raw process error.
 #[tauri::command]
-fn tunnel_status(supervisor: tauri::State<'_, Arc<TunnelSupervisor>>) -> TunnelStatus {
-    supervisor.status()
+fn tunnel_status(
+    store: tauri::State<'_, Arc<ConnectionConfigStore>>,
+    generation: Option<u64>,
+) -> Option<TunnelStatus> {
+    store.tunnel_status(generation)
+}
+
+#[tauri::command]
+fn managed_gameplay_ready(
+    store: tauri::State<'_, Arc<ConnectionConfigStore>>,
+    generation: u64,
+) -> bool {
+    store.managed_gameplay_ready(generation)
 }
 
 /// Returns only the renderer-facing connection tuple. SSH target/process
@@ -64,25 +75,20 @@ async fn connection_settings(
         .map_err(|_| "Imp could not read connection settings.".to_owned())?
 }
 
-/// Saves one update and, with `connect`, applies it live when no owned SSH
-/// process would change.
+/// Saves one update and, with `connect`, attempts the same candidate live.
 #[tauri::command]
 async fn save_connection_settings(
     store: tauri::State<'_, Arc<ConnectionConfigStore>>,
     check: tauri::State<'_, Arc<ManagedCheck>>,
-    tunnel: tauri::State<'_, Arc<TunnelSupervisor>>,
     generation: u64,
     connect: bool,
     update: ConnectionSettingsUpdate,
 ) -> Result<SaveOutcome, String> {
     let store = Arc::clone(store.inner());
     let check = Arc::clone(check.inner());
-    let tunnel = Arc::clone(tunnel.inner());
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .apply(&check, generation, update, connect, |config| {
-                tunnel.select_unowned(config.mode == TunnelMode::Direct);
-            })
+            .apply(&check, generation, update, connect)
             .unwrap_or_else(|error| SaveOutcome::Refused { error })
     })
     .await
@@ -107,6 +113,7 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             tunnel_status,
+            managed_gameplay_ready,
             node_status,
             gateway_status,
             connection_config,
@@ -152,12 +159,18 @@ pub fn run() {
 
             let config = tunnel_config::load(&config_path);
             let remote_access = remote_access::load_or_init(&remote_access_path);
+            let check = Arc::new(ManagedCheck::default());
+            let gameplay_fault = check.gameplay_fault_flag();
             let tunnel_supervisor = match &config {
                 LoadedConfig::Configured(config) => match config.mode {
                     TunnelMode::External => TunnelSupervisor::external(),
                     TunnelMode::Local => TunnelSupervisor::inactive(),
                     TunnelMode::Managed => match config.managed_destination() {
-                        Ok(destination) => TunnelSupervisor::managed(destination, SSH_FORWARD_PORT),
+                        Ok(destination) => TunnelSupervisor::managed_startup(
+                            destination,
+                            SSH_FORWARD_PORT,
+                            Arc::clone(&gameplay_fault),
+                        ),
                         Err(error) => {
                             eprintln!("imp: invalid managed tunnel destination: {error}");
                             TunnelSupervisor::inactive()
@@ -169,7 +182,8 @@ pub fn run() {
                     TunnelSupervisor::inactive()
                 }
             };
-            let config_store = ConnectionConfigStore::new(config_path, config);
+            let config_store = ConnectionConfigStore::new(config_path, config)
+                .with_tunnel(tunnel_supervisor, gameplay_fault);
             let node_supervisor =
                 NodeSupervisor::local(app.handle().clone(), NODE_PORT, Arc::clone(&runtime_owner));
             let gateway_supervisor = if remote_access.wss_enabled {
@@ -185,8 +199,7 @@ pub fn run() {
             };
 
             app.manage(Arc::new(config_store));
-            app.manage(Arc::new(ManagedCheck::default()));
-            app.manage(tunnel_supervisor);
+            app.manage(check);
             app.manage(runtime_owner);
             app.manage(node_supervisor);
             app.manage(gateway_supervisor);
@@ -197,7 +210,11 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
                 if let Some(check) = app_handle.try_state::<Arc<ManagedCheck>>() {
-                    match check.begin_shutdown() {
+                    let readiness = check.begin_shutdown();
+                    if let Some(store) = app_handle.try_state::<Arc<ConnectionConfigStore>>() {
+                        store.selected_tunnel().request_stop();
+                    }
+                    match readiness {
                         ExitReadiness::Ready(_) => {}
                         ExitReadiness::Waiting => api.prevent_exit(),
                         ExitReadiness::NeedsWait => {
@@ -228,8 +245,15 @@ pub fn run() {
                         }
                     }
                 }
-                if let Some(supervisor) = app_handle.try_state::<Arc<TunnelSupervisor>>() {
-                    if supervisor.shutdown() == tunnel::Retirement::Unconfirmed {
+                if let (Some(store), Some(check)) = (
+                    app_handle.try_state::<Arc<ConnectionConfigStore>>(),
+                    app_handle.try_state::<Arc<ManagedCheck>>(),
+                ) {
+                    if store
+                        .selected_tunnel()
+                        .shutdown_until(check.shutdown_deadline())
+                        == tunnel::Retirement::Unconfirmed
+                    {
                         eprintln!("imp: exiting without confirmation of managed SSH retirement");
                     }
                 }

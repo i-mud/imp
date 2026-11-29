@@ -20,6 +20,7 @@ on:
       - 'scripts/test-installed-connection.mjs'
       - 'scripts/managed-check-browser-fixture.mjs'
       - 'scripts/test-managed-check*.py'
+      - 'scripts/test-managed-switch.py'
       - 'scripts/test-structured-ssh.py'
       - 'scripts/check-version.mjs'
   push:
@@ -41,6 +42,7 @@ on:
       - 'scripts/test-installed-connection.mjs'
       - 'scripts/managed-check-browser-fixture.mjs'
       - 'scripts/test-managed-check*.py'
+      - 'scripts/test-managed-switch.py'
       - 'scripts/test-structured-ssh.py'
       - 'scripts/check-version.mjs'
   workflow_dispatch:
@@ -153,6 +155,14 @@ jobs:
           uv run --locked --project services/relay python scripts/test-managed-check-evidence.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run --locked --project services/relay python scripts/test-managed-check.py windows apps/desktop/src-tauri/target/debug/runtime-ownership-harness.exe
+
+      - name: Switch authenticated Managed gameplay relays
+        timeout-minutes: 5
+        env:
+          IMP_ACCEPTANCE_RUNNER: ${{ runner.environment }}
+        run: >-
+          uv run --locked --project services/relay python scripts/test-managed-switch.py
+          windows apps/desktop/src-tauri/target/debug/runtime-ownership-harness.exe
 
       - name: Build NSIS installer
         run: npm run tauri --workspace @imp/desktop -- build --bundles nsis

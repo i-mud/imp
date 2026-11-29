@@ -19,6 +19,7 @@ export interface RelaySourceOptions {
   };
   readonly webSocketFactory?: WebSocketFactory;
   readonly authenticationToken?: string;
+  readonly canConnect?: () => Promise<boolean>;
   /**
    * Best-known transport-level reason for the current unavailability, e.g.
    * from a managed SSH tunnel supervisor. Called only when a socket-level
@@ -40,6 +41,7 @@ export class RelayStateSource implements StateSource {
   private reconnectTimer: number | NodeJS.Timeout | null = null;
   private nextDelayMs: number;
   private running = false;
+  private generation = 0;
 
   constructor(options: RelaySourceOptions) {
     this.options = options;
@@ -57,6 +59,7 @@ export class RelayStateSource implements StateSource {
   }
 
   stop(): void {
+    this.generation += 1;
     this.running = false;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -70,7 +73,22 @@ export class RelayStateSource implements StateSource {
 
   private connect(): void {
     if (!this.running) return;
+    const canConnect = this.options.canConnect;
+    if (canConnect === undefined) {
+      this.openSocket();
+      return;
+    }
 
+    const generation = this.generation;
+    const settled = (allowed: boolean): void => {
+      if (!this.running || this.generation !== generation) return;
+      if (allowed === true) this.openSocket();
+      else this.reconnect('SSH tunnel unavailable.');
+    };
+    void canConnect().then(settled, () => settled(false));
+  }
+
+  private openSocket(): void {
     let socket: WebSocketLike;
     try {
       socket = this.factory(this.options.url);

@@ -1150,8 +1150,8 @@ edge, synthetic gameplay and candidate-installer configuration checks; it does
 not establish public or NAT reachability. Published-artifact and
 independent-player acceptance stay with 29.7.
 
-**29.5b: live switching without owned gameplay processes (implemented, not
-yet released).** **Save and connect** saves the exact validated settings and,
+**29.5b: live switching without owned gameplay processes (published in
+v0.10.0).** **Save and connect** saves the exact validated settings and,
 in the same native transaction, applies Local, External SSH and Direct WSS
 routes, including first setup and Direct endpoint or token replacement,
 without restarting Imp. The HUD retires its consumer before the change and
@@ -1160,9 +1160,13 @@ never falls back to a replaced route or credential, and a reload keeps native
 check faults. Changes to or from Managed SSH stay save-and-restart. See
 [status](status.md#slice-29---connection-onboarding) for evidence and limits.
 
-The other onboarding increments remain separate: Managed live switching
-(the rest of 29.5), 29.6 remote install simplification, and 29.7
-published-artifact acceptance and independent onboarding. Verify the matching
+**29.5c: Managed SSH live activation (not published).** Part A verified
+independent retirement; Part B adds live activation where verified
+retirement and shared-port conditions allow. See
+[status](status.md#slice-29---connection-onboarding).
+
+The other increments remain separate: 29.6 remote install simplification
+and 29.7 published-artifact acceptance and independent onboarding. Verify the matching
 published Windows installer and server bundle through ordinary play,
 then record independent outcomes on each priority route. Those gates and the
 [Slice 28 pilot conditions](#slice-28---external-alpha-readiness) are unchanged.
@@ -1304,15 +1308,10 @@ Slice 24 blocker.
 
 #### Live connection reconfiguration
 
-[Slice 29.5b](#slice-29---connection-onboarding) applies Local, External SSH
-and Direct WSS changes without restarting Imp. Changes to or from Managed SSH
-still configure the next application start and never replace the running SSH
-supervisor.
-
-The remaining work is safe live replacement of an owned Managed SSH route:
-independently retirable per-route ownership, bounded confirmed retirement and
-a shared-port preflight, without weakening the existing ownership, credential,
-and no-replay guarantees.
+[Slice 29.5](#slice-29---connection-onboarding) applies supported changes
+without restarting Imp, including Managed SSH when the active owned route
+can retire and the shared forwarding port is available. Native permission
+to open a Managed socket does not establish strict destination attribution.
 
 #### Desktop distribution hardening
 

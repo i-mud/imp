@@ -88,8 +88,9 @@ The Settings UI is intentionally outside that runtime selection seam. A
 live switch never hot-swaps a `StateSource` or `ActionSink` within a page: the
 page stops its source (restarting it on the same route only after a definitive
 refusal) and is replaced by a new page whose `createRuntimeClients()` reads the
-new running selection. It never replaces a `TunnelSupervisor`; Managed SSH
-changes wait for the next process. See
+new running selection. In Managed mode, every new state/action socket also
+checks native readiness for the page generation before it opens. This is
+not listener or destination authentication. See
 [live route replacement](../processes/connection-lifecycle.md#live-route-replacement).
 
 Loopback runtime modes also supply a synchronous diagnostic accessor to

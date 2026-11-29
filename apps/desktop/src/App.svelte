@@ -5,7 +5,7 @@
   import type { AppRuntime } from './lib/config.ts';
   import { HudStore } from './lib/hud/store.svelte.ts';
 
-  let { source, actionSink, setupState }: AppRuntime = $props();
+  let { source, actionSink, setupState, routeIssue }: AppRuntime = $props();
   let store = $state.raw<HudStore>();
 
   onMount(() => {
@@ -26,7 +26,7 @@
 </script>
 
 {#if setupState}
-  <Hud {setupState} />
+  <Hud {setupState} {routeIssue} />
 {:else if store && actionSink}
   {@const activeStore = store}
   <Hud

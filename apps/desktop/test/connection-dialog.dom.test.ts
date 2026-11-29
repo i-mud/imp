@@ -173,7 +173,7 @@ describe('ConnectionDialog route editor', () => {
     expect(document.querySelector('dd')?.textContent).toContain('No connection configured');
     expect(document.querySelector('input:checked')).toBeNull();
     expect(document.querySelector('input[name="remote-method"]')).toBeNull();
-    expect(button('Save').disabled).toBe(true);
+    expect(button('Save and connect').disabled).toBe(true);
     await submit();
     expect(onsave).not.toHaveBeenCalled();
 
@@ -192,7 +192,7 @@ describe('ConnectionDialog route editor', () => {
     expect(document.querySelector('input[name="remote-method"]:checked')).toBeNull();
     expect(document.querySelector('details')?.open).toBe(false);
     expect(document.querySelector('details summary')?.textContent).toBe('Advanced');
-    expect(button('Save').disabled).toBe(true);
+    expect(button('Save and connect').disabled).toBe(true);
 
     await choose('managed');
     expect(field('ssh-host').labels?.[0]?.textContent?.trim()).toBe('Server');
@@ -454,7 +454,7 @@ describe('ConnectionDialog Managed check', () => {
       destination: { sshDestination: { host: 'mud.fixture.invalid', username: 'player', port: 2222 } },
     });
     expect(status()).toBe('Checking connection…');
-    expect(button('Save').disabled).toBe(true);
+    expect(button('Save and connect').disabled).toBe(true);
     await submit();
     await click(checkButton);
     expect(invoke).toHaveBeenCalledTimes(1);
@@ -474,7 +474,7 @@ describe('ConnectionDialog Managed check', () => {
     expect(onsave).not.toHaveBeenCalled();
     const current = fromStore(settingsStore);
     expect(current.current).toEqual(connectionState(null));
-    expect(button('Save').disabled).toBe(false);
+    expect(button('Save and connect').disabled).toBe(false);
   });
 
   it.each([
@@ -541,14 +541,14 @@ describe('ConnectionDialog Managed check', () => {
       cancel.resolve();
       await cancel.promise;
       await settle();
-      expect(button('Save').disabled).toBe(true);
+      expect(button('Save and connect').disabled).toBe(true);
       await submit();
       expect(onsave).not.toHaveBeenCalled();
 
       check.resolve(result);
       await waitForSaveEnabled(signal);
       expect(status()).toBe(message);
-      expect(button('Save').disabled).toBe(false);
+      expect(button('Save and connect').disabled).toBe(false);
     },
   );
 
@@ -563,12 +563,12 @@ describe('ConnectionDialog Managed check', () => {
       if (change === 'representation') await click(button('Use server and username'));
       if (change === 'mode') await choose('local');
       expect(invoke).toHaveBeenLastCalledWith('cancel_managed_connection', { requestId });
-      expect(button('Save').disabled).toBe(true);
+      expect(button('Save and connect').disabled).toBe(true);
       await submit();
       expect(onsave).not.toHaveBeenCalled();
       check.resolve('live');
       await waitForSaveEnabled(signal);
-      expect(button('Save').disabled).toBe(false);
+      expect(button('Save and connect').disabled).toBe(false);
       expect(status() ?? '').toBe('');
       expect(document.body.textContent).not.toContain('reported live state');
     },
@@ -592,12 +592,12 @@ describe('ConnectionDialog Managed check', () => {
       expect(invoke).toHaveBeenLastCalledWith('cancel_managed_connection', { requestId: previousId });
 
       await setup(ALIAS);
-      expect(button('Save').disabled).toBe(true);
+      expect(button('Save and connect').disabled).toBe(true);
       expect(status()).toBe('Finishing previous check…');
       old.resolve('live');
       await waitForSaveEnabled(signal);
       expect(status()).toBe('');
-      expect(button('Save').disabled).toBe(false);
+      expect(button('Save and connect').disabled).toBe(false);
       const current = deferredCheck();
       await click(button('Check connection'));
       expect(invoke).toHaveBeenLastCalledWith('check_managed_connection', {
@@ -650,9 +650,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     const { onsave } = await setup();
     await choose(mode);
     if (mode === 'managed') await fillServerLogin('reviewed-host');
-    // Server logins still switch on restart, so only the other routes offer to connect now.
-    const label = mode === 'managed' ? 'Save' : 'Save and connect';
-    await click(button(label));
+    await click(button('Save and connect'));
 
     expect(onsave).not.toHaveBeenCalled();
     expect(warning()?.getAttribute('role')).toBe('alert');
@@ -662,7 +660,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     expect(message).toMatch(/token.*deliberately rotating.*server credential/);
     expect(message).not.toMatch(/restart/);
     expect(document.activeElement).toBe(button('Cancel'));
-    const confirm = button('Remove credentials and save');
+    const confirm = button('Remove credentials and connect');
     expect(confirm.type).toBe('button');
     expect(confirm.getAttribute('aria-describedby')).toBe(warning()?.id);
 
@@ -676,7 +674,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     );
     await vi.waitFor(() => {
       flushSync();
-      expect(document.activeElement).toBe(button(label));
+      expect(document.activeElement).toBe(button('Save and connect'));
     });
   });
 
@@ -695,7 +693,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     expect(field('ssh-host').value).toBe('pending-host');
     expect(field('ssh-username').value).toBe('player');
     expect(document.querySelector<HTMLInputElement>('input[value="managed"]')?.checked).toBe(true);
-    expect(document.activeElement).toBe(button('Save'));
+    expect(document.activeElement).toBe(button('Save and connect'));
     await submit();
     expect(warning()).not.toBeNull();
     expect(onsave).not.toHaveBeenCalled();
@@ -717,7 +715,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     await submit();
     await submit();
     expect(onsave).not.toHaveBeenCalled();
-    const confirm = button('Remove credentials and save');
+    const confirm = button('Remove credentials and connect');
     flushSync(() => {
       confirm.click();
       confirm.click();
@@ -736,7 +734,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     expect(onclose).not.toHaveBeenCalled();
     deferred.resolve(true);
     await settle();
-    expect(button('Save').disabled).toBe(false);
+    expect(button('Save and connect').disabled).toBe(false);
     expect(document.querySelector('.saved-message')).not.toBeNull();
   });
 
@@ -744,7 +742,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     const { onsave } = await setup();
     await choose('local');
     await submit();
-    const staleConfirm = button('Remove credentials and save');
+    const staleConfirm = button('Remove credentials and connect');
     flushSync(() => {
       document.querySelector<HTMLInputElement>('input[name="client-location"][value="remote"]')!.click();
       staleConfirm.click();
@@ -755,7 +753,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     await choose('external');
     await submit();
     expect(onsave).not.toHaveBeenCalled();
-    await click(button('Remove credentials and save'));
+    await click(button('Remove credentials and connect'));
     expect(onsave).toHaveBeenCalledExactlyOnceWith({ mode: 'external' });
   });
 
@@ -764,7 +762,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     await choose('managed');
     await fillServerLogin('first-host');
     await submit();
-    const staleConfirm = button('Remove credentials and save');
+    const staleConfirm = button('Remove credentials and connect');
     flushSync(() => {
       const server = field('ssh-host');
       server.value = 'second-host';
@@ -776,7 +774,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     expect(onsave).not.toHaveBeenCalled();
     await submit();
     expect(onsave).not.toHaveBeenCalled();
-    await click(button('Remove credentials and save'));
+    await click(button('Remove credentials and connect'));
     expect(onsave).toHaveBeenCalledExactlyOnceWith({
       mode: 'managed',
       sshDestination: { host: 'second-host', username: 'player' },
@@ -791,7 +789,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     const { errorStore } = await setup(DIRECT, onsave);
     await choose('local');
     await submit();
-    await click(button('Remove credentials and save'));
+    await click(button('Remove credentials and connect'));
     flushSync(() => errorStore.set('Could not save native connection settings.'));
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(
       'Could not save native connection settings.',
@@ -801,7 +799,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     await submit();
     expect(onsave).toHaveBeenCalledTimes(1);
     expect(warning()).not.toBeNull();
-    await click(button('Remove credentials and save'));
+    await click(button('Remove credentials and connect'));
     expect(onsave).toHaveBeenCalledTimes(2);
     expect(onsave).toHaveBeenLastCalledWith({ mode: 'local' });
   });
@@ -840,7 +838,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     await fillServerLogin('refreshed-host');
     await submit();
     expect(onsave).not.toHaveBeenCalled();
-    await click(button('Remove credentials and save'));
+    await click(button('Remove credentials and connect'));
     expect(onsave).toHaveBeenCalledExactlyOnceWith({
       mode: 'managed',
       sshDestination: { host: 'refreshed-host', username: 'player' },

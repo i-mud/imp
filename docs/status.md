@@ -200,7 +200,7 @@ character's vitals update during play. Strict Guided gameplay stays deferred.
 Published-artifact gameplay acceptance and independent player onboarding
 remain outstanding (29.7).
 
-**29.5b implemented, not yet released: live switching without owned gameplay
+**29.5b, published in v0.10.0: live switching without owned gameplay
 processes.** **Save and connect** is one native transaction: it checks the
 page generation and the existing save admission, validates and atomically
 persists the exact update, and applies that same configuration as the running
@@ -248,7 +248,24 @@ depends on the action still being in flight; an action that already settled as
 uncertain stays uncertain. Installed Direct switching uses reserved endpoints,
 so it proves the WebView's socket targets, not authentication; authenticated
 Direct switching is source-fixture evidence. The installed gate runs without
-the producer-side gateway. Managed live switching remains future 29.5 work.
+the producer-side gateway. These are historical 29.5b results.
+
+**29.5c: Managed SSH live activation (not published).** Part A
+([PR #77](https://github.com/i-mud/imp/pull/77)) proved confirmed retirement of
+the production supervisor, contained child tree, stderr reader and owned
+listeners while independent processes survived. Hosted fixture shutdown
+took 20.182 ms on Linux and 39.951 ms on Windows; the one- and four-second
+budgets were unchanged. This did not enable live changes or authenticate a
+gameplay transition.
+
+Part B applies supported changes involving Managed SSH with **Save and
+connect**. An occupied forwarding port or unconfirmed retirement can block
+activation. The new HUD page gets only the selected route; an unavailable
+replacement never falls back to the old server. Startup adoption is
+unchanged. Shared-port probes and successful checks still do not attribute
+subsequent gameplay streams. The earlier intermittent Windows SSH fixture
+startup failure is unexplained and is not attributed to the application.
+Published-artifact and independent onboarding acceptance remain in 29.7.
 
 ## Slice 28 — External Alpha Readiness
 

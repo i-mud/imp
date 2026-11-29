@@ -13,6 +13,7 @@ import {
   loadConnectionConfig,
   loadConnectionSettings,
   managedCheckPending,
+  managedGameplayGuard,
   saveConnectionSettings,
   watchConnectionDiagnostics,
 } from '../src/lib/tunnel.ts';
@@ -61,7 +62,7 @@ describe('watchConnectionDiagnostics', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(detail()).toBe('Establishing SSH tunnel…');
-    expect(invoke).toHaveBeenCalledWith('tunnel_status');
+    expect(invoke).toHaveBeenCalledWith('tunnel_status', undefined);
     expect(invoke).not.toHaveBeenCalledWith('node_status');
   });
 
@@ -82,7 +83,29 @@ describe('watchConnectionDiagnostics', () => {
 
     expect(detail()).toBe('Starting local Imp node…');
     expect(invoke).toHaveBeenCalledWith('node_status');
-    expect(invoke).not.toHaveBeenCalledWith('tunnel_status');
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain('tunnel_status');
+  });
+
+  it('keeps SSH diagnostic polls bound to the page that started them', async () => {
+    vi.useFakeTimers();
+    setTauriRuntime(true);
+    const config = { mode: 'local', stateUrl: 'ws://127.0.0.1:8789/state', authenticationToken: null };
+    invoke.mockResolvedValueOnce({ ...config, generation: 10 });
+    await loadConnectionConfig();
+    invoke.mockResolvedValueOnce({ diagnostic: 'reconnecting' });
+    const detail = watchConnectionDiagnostics('tunnel');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detail()).toBe('Establishing SSH tunnel…');
+
+    invoke.mockResolvedValueOnce({ ...config, generation: 11 });
+    await loadConnectionConfig();
+    invoke.mockResolvedValueOnce(null);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(detail()).toBeNull();
+    expect(invoke.mock.calls.filter(([command]) => command === 'tunnel_status')).toEqual([
+      ['tunnel_status', { generation: 10 }],
+      ['tunnel_status', { generation: 10 }],
+    ]);
   });
 });
 
@@ -164,6 +187,42 @@ describe('native connection settings', () => {
     });
   });
 
+  it('does not reuse Managed readiness across attempts or generations', async () => {
+    setTauriRuntime(true);
+    const managed = {
+      mode: 'local',
+      stateUrl: 'ws://127.0.0.1:8789/state',
+      authenticationToken: null,
+      managedGameplay: true,
+    };
+    invoke.mockResolvedValueOnce({ ...managed, generation: 42 });
+    await expect(loadConnectionConfig()).resolves.toEqual(managed);
+    const oldGuard = managedGameplayGuard();
+
+    invoke.mockRejectedValueOnce(new Error('bridge unavailable')).mockResolvedValueOnce(true);
+    await expect(oldGuard()).resolves.toBe(false);
+    await expect(oldGuard()).resolves.toBe(true);
+    const late = Promise.withResolvers<boolean>();
+    invoke.mockReturnValueOnce(late.promise);
+    const permission = oldGuard();
+    invoke.mockResolvedValueOnce({ ...managed, generation: 43 });
+    await loadConnectionConfig();
+    late.resolve(true);
+    await expect(permission).resolves.toBe(false);
+    await expect(oldGuard()).resolves.toBe(false);
+
+    invoke.mockResolvedValueOnce(false);
+    await expect(managedGameplayGuard()()).resolves.toBe(false);
+    expect(invoke.mock.calls).toEqual([
+      ['connection_config'],
+      ['managed_gameplay_ready', { generation: 42 }],
+      ['managed_gameplay_ready', { generation: 42 }],
+      ['managed_gameplay_ready', { generation: 42 }],
+      ['connection_config'],
+      ['managed_gameplay_ready', { generation: 43 }],
+    ]);
+  });
+
   it('asks for a new page instead of saving without a boot identity', async () => {
     // A fresh bridge has no boot identity; the shared instance may already hold one.
     vi.resetModules();
@@ -225,27 +284,33 @@ describe('Managed connection check bridge', () => {
   });
 });
 
-it('latches a native save retirement fault and blocks subsequent checks and saves before IPC', async () => {
-  // Exercise the app-lifetime latch in a fresh bridge without changing the shared test instance.
-  vi.resetModules();
-  const bridge = await import('../src/lib/tunnel.ts');
-  setTauriRuntime(true);
-  invoke.mockResolvedValueOnce({ mode: 'local', stateUrl: null, authenticationToken: null, generation: 1 });
-  await bridge.loadConnectionConfig();
-  const refused = { outcome: 'refused', error: 'retirement_unconfirmed' };
-  invoke.mockResolvedValueOnce(refused);
-  const update = { mode: 'managed', sshTarget: 'configured-alias' } as const;
+it.each(['retirement_unconfirmed', 'gameplay_retirement_unconfirmed'])(
+  'latches native %s for dialog admission but preserves native stale ordering for saves',
+  async (error) => {
+    // Exercise the app-lifetime latch in a fresh bridge without changing the shared test instance.
+    vi.resetModules();
+    const bridge = await import('../src/lib/tunnel.ts');
+    setTauriRuntime(true);
+    invoke.mockResolvedValueOnce({ mode: 'local', stateUrl: null, authenticationToken: null, generation: 1 });
+    await bridge.loadConnectionConfig();
+    const refused = { outcome: 'refused', error };
+    invoke.mockResolvedValueOnce(refused);
+    const update = { mode: 'managed', sshTarget: 'configured-alias' } as const;
 
-  await expect(bridge.saveConnectionSettings(update, false)).resolves.toEqual(refused);
-  expect(get(bridge.managedCheckRestartRequired)).toBe(true);
-  expect(get(bridge.managedCheckPending)).toBe(false);
-  expect(bridge.checkManagedConnection({ sshTarget: update.sshTarget })).toBeNull();
-  await expect(bridge.saveConnectionSettings(update, false)).resolves.toEqual(refused);
-  expect(invoke.mock.calls).toEqual([
-    ['connection_config'],
-    ['save_connection_settings', { generation: 1, connect: false, update }],
-  ]);
-});
+    await expect(bridge.saveConnectionSettings(update, false)).resolves.toEqual(refused);
+    expect(get(bridge.managedCheckRestartRequired)).toBe(error === 'retirement_unconfirmed');
+    expect(get(bridge.managedGameplayRestartRequired)).toBe(error === 'gameplay_retirement_unconfirmed');
+    expect(get(bridge.managedCheckPending)).toBe(false);
+    expect(bridge.checkManagedConnection({ sshTarget: update.sshTarget })).toBeNull();
+    invoke.mockResolvedValueOnce({ outcome: 'stale' });
+    await expect(bridge.saveConnectionSettings(update, false)).resolves.toEqual({ outcome: 'stale' });
+    expect(invoke.mock.calls).toEqual([
+      ['connection_config'],
+      ['save_connection_settings', { generation: 1, connect: false, update }],
+      ['save_connection_settings', { generation: 1, connect: false, update }],
+    ]);
+  },
+);
 
 it('restores a check that outlived a reload and keeps a native fault, never clearing it', async () => {
   // A fresh bridge stands for a new page: its admission hints start empty.
@@ -276,4 +341,20 @@ it('restores a check that outlived a reload and keeps a native fault, never clea
     ['managed_check_state'],
     ['managed_check_state'],
   ]);
+});
+
+it('restores a gameplay fault without attributing it to the diagnostic', async () => {
+  // A fresh bridge models the new page without the other tests' admission hints.
+  vi.resetModules();
+  const bridge = await import('../src/lib/tunnel.ts');
+  setTauriRuntime(true);
+  invoke.mockResolvedValueOnce({
+    checkActive: false,
+    restartRequired: false,
+    gameplayRestartRequired: true,
+  });
+  await bridge.restoreManagedCheckState();
+  expect(get(bridge.managedGameplayRestartRequired)).toBe(true);
+  expect(get(bridge.managedCheckRestartRequired)).toBe(false);
+  expect(bridge.checkManagedConnection({ sshTarget: 'configured-alias' })).toBeNull();
 });

@@ -57,7 +57,7 @@ host trust and a noninteractive login; Imp doesn't handle SSH prompts.
 3. Select **Set up connection** or go to **Settings → Connection → Manage**.
    Choose **On another computer or server → Use my server login**. Enter
    the same **Server**, **Username**, and, if specified, **Port (optional)**.
-   Follow [Check, save and restart](#check-save-and-restart).
+   Follow [Check and connect](#check-and-connect).
 
 Enter a server name, not a URL or a full SSH command. **Server** accepts an
 ASCII DNS name (letters, digits and hyphens; labels must start and end with
@@ -118,13 +118,13 @@ Use an existing SSH alias**, then enter the alias in **SSH target**. With
 [v0.6.0](https://github.com/i-mud/imp/releases/tag/v0.6.0), enter your alias in
 **SSH target** directly. In [v0.5.4](../docs/install-windows.md#published-v054),
 open the manager via Settings and select **Managed** instead.
-Follow [Check, save and restart](#check-save-and-restart).
+Follow [Check and connect](#check-and-connect).
 
 A saved SSH target stays in alias mode and is not parsed or migrated to
 the separate fields. Legacy Managed SSH retains its existing host-key
 settings; switching to separate fields is optional.
 
-### Check, save and restart
+### Check and connect
 
 1. In v0.8.0 or later, select **Check connection**. Imp uses the
    entered login without saving it or changing the running connection. The
@@ -134,10 +134,11 @@ settings; switching to separate fields is optional.
    stops the check; editing the login or closing the dialog also cancels it.
    If your version doesn't show this control, use the
    [terminal preflight](#terminal-preflight).
-2. Select **Save**, choose **Quit Imp** in the tray, then reopen Imp to apply
-   the change. Server login changes still need this restart, also in source
-   builds after v0.9.0 that switch other connections live. A check result is
-   not a requirement for saving.
+2. Select **Save and connect** where offered. If another tunnel or program
+   occupies port `8789`, release it and try again. Imp leaves it running.
+   Published v0.10.0 and earlier still require **Save**, **Quit Imp**, and
+   reopening Imp for any change involving Managed SSH. A check result is not
+   a requirement for saving.
 3. In TinyFugue, select the intended world and play. Setup is complete when
    Imp shows your intended character and the vitals visibly update.
 
@@ -146,7 +147,7 @@ that check. A stale, down, or missing-state result can mean the relay is
 reachable but isn't supplying usable live data. A timeout doesn't prove the
 relay is down. The check doesn't test whether the desktop gameplay port
 (`8789`) can bind, identify which relay gameplay state or actions will reach
-after restart, or confirm the intended character or continuing updates.
+after saving, or confirm the intended character or continuing updates.
 
 Imp and the OpenSSH client it starts for the check don't open a listening
 port. If you use `ProxyJump` or `ProxyCommand`, make sure every proxy or jump
@@ -200,13 +201,10 @@ there to stop your forward.
 
 In Imp, select **Set up connection** or open **Settings → Connection →
 Manage**. Choose **On another computer or server → Advanced → Use my own SSH
-tunnel**. In source builds after v0.9.0, select **Save and connect**: the HUD
-switches to your tunnel without restarting Imp. With a published installer up
-to v0.9.0, select **Save**, then use **Quit Imp** in the tray and reopen Imp;
-if you already saved External SSH, restart only if you haven't reopened Imp
-since saving. Switching from a running server login to External SSH still
-applies only after you quit and reopen Imp. Imp never starts or stops your
-tunnel.
+tunnel**. Select **Save and connect** where offered. Published v0.10.0
+can already apply External live, except when switching from Managed SSH.
+With older installers or when you only have **Save**, quit and reopen Imp
+to apply the saved settings. Imp never starts or stops your tunnel.
 
 In [v0.5.4](../docs/install-windows.md#published-v054), an unchanged fresh
 install already uses **External**. If switching from another mode in that
@@ -222,15 +220,14 @@ reusing a master. Proxy or jump clients must also be configured for trusted,
 noninteractive foreground operation; the target options don't make nested
 clients foreground or contain independently persistent processes.
 
-Both forms of Managed SSH supervise their own forward. If a listener on the
-desktop port already answers like an Imp relay, Imp can use it without owning
-it. The relay health check cannot tell which server the listener reaches,
-and a successful SSH login is not proof that the desktop's state or action
-connection uses that login. Check that an existing forward goes to the intended
-server before use. Managed can start its own forward when the port becomes
-free. Quitting Imp stops only its own SSH child, not an existing forward or
-the server services. Loopback limits network exposure; it does not exclude
-other local processes.
+Both forms of Managed SSH supervise their own forward. On application startup
+Imp can adopt a compatible listener without owning it. A live switch to a
+server login does not adopt a conflicting listener; release `8789` or use
+External SSH instead. A compatible health reply cannot identify the server.
+Port checks are not reservations, and on Windows even separate listeners
+can share a port under some conditions. Verify the intended character and
+fresh game data, not just the SSH login or a health response. Quitting Imp
+stops only its own SSH tree, not existing forwards or server services.
 
 With External, Imp doesn't start, reconnect, or stop the forward.
 `ExitOnForwardFailure` makes SSH exit if it can't set up the forward; it
