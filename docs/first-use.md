@@ -25,9 +25,9 @@ remote relay without saving or changing the running HUD connection. It needs
 the same established host trust and noninteractive login, and it isn't one of
 the setup checkpoints above: it doesn't identify the gameplay route or your
 character. Select **Save and connect** where offered, then confirm the
-intended character's vitals update. In published v0.10.0 server-login changes
-still require saving, quitting from the tray and reopening. Other routes
-already switch live in that release. v0.7.0 uses the
+intended character's vitals update. From v0.11.0, this includes changes to
+or from a server login. In v0.10.0 those changes still require saving,
+quitting from the tray and reopening. v0.7.0 uses the
 [terminal preflight](../deploy/ssh.md#terminal-preflight).
 
 In either layout, hover over the status dot beside the character name:

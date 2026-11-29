@@ -187,11 +187,10 @@ release it yourself before trying Managed SSH again.
 ## Connection settings don't take effect
 
 - **Meaning:** **In use** is the active route; **Saved for next launch**
-  means the saved settings aren't active. Published v0.10.0 applies Local,
-  External SSH and Direct WSS live, but changes involving Managed SSH
-  require a restart in that release. Source builds with Managed live
-  activation also support server-login switches with **Save and connect**,
-  unless the forwarding port is occupied or the previous tunnel cannot be
+  means the saved settings aren't active. In v0.10.0 changes involving
+  Managed SSH require a restart. From v0.11.0, use **Save and connect** for
+  server-login changes as well. An occupied forwarding port or an
+  unconfirmed retirement of the previous tunnel can prevent activation.
   retired. Closing the dialog and **Check connection** do not save changes.
 - **Check and recover:** If the intended route is already saved for next
   launch, use **Quit Imp** in the Windows notification area and reopen Imp.

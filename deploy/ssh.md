@@ -134,11 +134,11 @@ settings; switching to separate fields is optional.
    stops the check; editing the login or closing the dialog also cancels it.
    If your version doesn't show this control, use the
    [terminal preflight](#terminal-preflight).
-2. Select **Save and connect** where offered. If another tunnel or program
-   occupies port `8789`, release it and try again. Imp leaves it running.
-   Published v0.10.0 and earlier still require **Save**, **Quit Imp**, and
-   reopening Imp for any change involving Managed SSH. A check result is not
-   a requirement for saving.
+2. In v0.11.0 and later, select **Save and connect**. If another tunnel
+   or program occupies port `8789`, release it and try again; Imp leaves it
+   running. In v0.10.0 and earlier, changes involving Managed SSH require
+   **Save**, **Quit Imp**, and reopening Imp. A check result is not a
+   requirement for saving.
 3. In TinyFugue, select the intended world and play. Setup is complete when
    Imp shows your intended character and the vitals visibly update.
 
@@ -201,10 +201,10 @@ there to stop your forward.
 
 In Imp, select **Set up connection** or open **Settings → Connection →
 Manage**. Choose **On another computer or server → Advanced → Use my own SSH
-tunnel**. Select **Save and connect** where offered. Published v0.10.0
-can already apply External live, except when switching from Managed SSH.
-With older installers or when you only have **Save**, quit and reopen Imp
-to apply the saved settings. Imp never starts or stops your tunnel.
+tunnel**. Select **Save and connect** where offered. In v0.10.0, switching
+from Managed SSH to External still requires quitting and reopening Imp;
+in v0.11.0 it can apply live. If you only have **Save**, quit and reopen
+Imp to apply the saved settings. Imp never starts or stops your tunnel.
 
 In [v0.5.4](../docs/install-windows.md#published-v054), an unchanged fresh
 install already uses **External**. If switching from another mode in that

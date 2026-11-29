@@ -1157,13 +1157,14 @@ routes, including first setup and Direct endpoint or token replacement,
 without restarting Imp. The HUD retires its consumer before the change and
 reloads onto the new running route; it refuses while an action is pending,
 never falls back to a replaced route or credential, and a reload keeps native
-check faults. Changes to or from Managed SSH stay save-and-restart. See
+check faults. Changes to or from Managed SSH require a restart in v0.10.0. See
 [status](status.md#slice-29---connection-onboarding) for evidence and limits.
 
-**29.5c: Managed SSH live activation (not published).** Part A verified
-independent retirement; Part B adds live activation where verified
-retirement and shared-port conditions allow. See
-[status](status.md#slice-29---connection-onboarding).
+**29.5c: Managed SSH live activation (published in v0.11.0).** Part A verified
+independent retirement; Part B applies live changes where confirmed
+retirement and shared-port conditions allow. Slice 29.5 is complete.
+See [status](status.md#slice-29---connection-onboarding) for the native,
+OpenSSH and pre-release installer evidence and its limits.
 
 The other increments remain separate: 29.6 remote install simplification
 and 29.7 published-artifact acceptance and independent onboarding. Verify the matching
