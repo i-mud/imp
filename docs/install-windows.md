@@ -48,9 +48,10 @@ In v0.10.0, Local, External SSH and Direct WSS changes use **Save and connect**
 when they don't involve a server login. Changes to or from Managed SSH still
 require quitting and reopening Imp in that release.
 
-From v0.11.0, use **Save and connect** for all
-four routes. The HUD reloads in the same Imp process and shows whether the
-selected connection works. Wait for any pending action before saving. When
+From v0.11.0, use **Save and connect** for all four routes without normally
+restarting Imp. The HUD reloads in the same Imp process. Wait for any pending
+action before saving. A connection shown as **In use** doesn't prove game
+data is live.
 switching to a server login, stop another tunnel using port `8789` first.
 Imp never stops a tunnel you started. If Imp can't confirm that its own
 previous tunnel stopped, quit and reopen it to use the saved settings.

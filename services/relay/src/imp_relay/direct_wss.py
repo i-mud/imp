@@ -942,7 +942,11 @@ def _mutate(
                         _verify_gateway(token)
                         if public_url is not None:
                             _verify_public(public_url, token, loopback)
-                            stdout.write("Public WSS endpoint: verified.\n")
+                            stdout.write(
+                                "Public WSS endpoint: verified locally, not from outside the router.\n"
+                                if loopback
+                                else "Public WSS endpoint: verified.\n"
+                            )
                         stdout.write(
                             "Gateway: locally verified; enabled for boot.\n"
                             if expected_enabled
@@ -953,22 +957,22 @@ def _mutate(
                             "Credential rotated; gateway remains stopped and enablement is unchanged.\n"
                         )
                     stdout.write(
-                        "Use the verified public state URL.\n"
+                        f"Public state URL: {public_url.geturl()}\n"
                         if public_url is not None
                         else "Public state URL: wss://<your-public-host>/state\n"
                         "Configure your TLS proxy to forward approved routes to 127.0.0.1:8788.\n"
                     )
                     code = _connection_code(public_url.geturl(), token) if public_url is not None else None
+                    stdout.write("In Imp, choose Use remote Imp credentials.\n")
                     if code is not None:
-                        paste = "Paste the connection code, or the URL and token separately, into "
-                        paste += "Settings -> Connection -> Direct.\n"
+                        stdout.write("Paste the private code, or enter the state URL and pairing token.\n")
                     elif public_url is not None:
-                        paste = "A connection code is unavailable for this URL; "
-                        paste += "enter the URL and token separately.\n"
+                        stdout.write(
+                            "No connection code for this URL. Enter the URL and pairing token manually.\n"
+                        )
                     else:
-                        paste = "Paste the URL and token separately into Settings -> Connection -> Direct.\n"
-                    stdout.write(paste)
-                    stdout.write("Save and restart Imp.\n")
+                        stdout.write("Enter the public state URL and pairing token manually.\n")
+                    stdout.write("Review the endpoint, then select Save and connect.\n")
                     check_interrupted()
                     if code is None:
                         _write_pairing_token(token, stdout)

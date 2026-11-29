@@ -101,11 +101,16 @@ provides that hook too. Imp does not provide GMCP negotiation.
 
 Before installing the Imp server bundle, check what your usual launcher
 actually executes. In the shell, `type -a tf` shows aliases, functions, and
-binaries that may shadow a newer install. Check any wrapper, service, or
-terminal multiplexer launch command as well. On Linux, `readlink "/proc/$tf_pid/exe"`
-(with `tf_pid` set to the actual process PID) reports the running executable;
-check the startup banner and run the [native restart regression](#native-restart-regression)
-against that exact binary before live acceptance.
+binaries that may shadow a newer install. Inspect any wrapper, service, or
+terminal multiplexer launch command and check the banner from your normal
+TinyFugue invocation. On Linux, `readlink "/proc/$tf_pid/exe"` (with `tf_pid`
+set to the actual process PID) reports the running executable. Check that
+build's feature information for GMCP support, or confirm that your existing
+GMCP handlers receive events during normal play. If the executable or startup
+file is unclear, resolve it before installing; don't start or restart TF just
+to check it. For live acceptance, run the
+[native restart regression](#native-restart-regression) against that exact
+binary, not against a live session.
 
 Updating Imp or reloading its capture hook does not repair an already-running
 unpatched executable. Start a new TinyFugue process from the corrected binary
@@ -129,22 +134,24 @@ and confirm the hook loads before the startup path connects or logs in.
 
 ## Running (normal production path)
 
-Use the [release bundle guide](../../deploy/README.md#install-from-a-release-bundle)
-to install the relay, feed, and capture hook. Follow the [startup-file instructions](../../deploy/README.md#tinyfugue-startup-file)
+Use the [remote quick start](../../docs/quickstart/tinyfugue-remote.md#on-the-linux-server)
+to install the relay, feed, and capture hook, or the [Direct WSS guide](../../deploy/direct-wss.md)
+for a public endpoint. Follow the [startup-file instructions](../../deploy/README.md#tinyfugue-startup-file)
 if the installer cannot establish load order. Capture is additive and sends no
 GMCP of its own.
 
 If TinyFugue is already running the corrected executable, run
-`/load ~/.config/imp/capture.tf` once after installation, before testing
-restart recovery. Installing the file does not reload that process. No MUD
-reconnect is needed when the matching normalized checkpoint still contains
-previously captured identity.
+`/load ~/.config/imp/capture.tf` once in that session after installation.
+Installing the file does not reload it, and you don't need to close a healthy
+MUD session just because you installed Imp. A matching normalized checkpoint
+can recover previously captured identity without reconnecting; otherwise Imp
+waits for the server to send identity over GMCP.
 
 The hook writes to the fixed path `~/.local/state/imp/spool`.
 `imp-feed` creates that path as a symlink into its private runtime
 directory and owns everything downstream. On an installed VPS, run the relay
 and feed using `systemctl --user start imp-relay.service imp-feed.service`.
-The normal installer starts them for you.
+The normal installer starts them for you unless you pass `--no-start`.
 
 `imp-feed` acquires the single-producer lock, creates the private drained
 spool, parses versioned events, keeps normalization isolated per world, and

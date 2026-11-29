@@ -5,8 +5,12 @@ without an SSH tunnel. Use it only where you trust the users and programs on
 both computers. **Already have a WSS URL and pairing token?**
 [Skip to desktop setup](#direct-desktop-configuration).
 
-If you're setting up the server, review the route below before following the
-[verified release bundle instructions](README.md#install-from-a-release-bundle).
+Direct WSS is outside initial alpha recruitment. If you're setting up the
+server, check the [Linux and TinyFugue prerequisites](README.md#install-from-a-release-bundle).
+Use the [verified download block](../docs/quickstart/tinyfugue-remote.md#on-the-linux-server),
+replacing its final `./install.sh` line with the command for your route below.
+Or [download, verify, and extract manually](README.md#manual-download-and-verification).
+Add `--tf-startup` if [TinyFugue uses an alternate startup file](README.md#tinyfugue-startup-file).
 Automatic Direct setup requires Debian or Ubuntu with systemd, `ip` and `ss`
 from iproute2, Caddy available from the system apt repositories, and `sudo`
 access. Let Imp install Caddy; don't preinstall it. The installer refuses
@@ -52,13 +56,14 @@ the loopback relay (`8787`) or gateway (`8788`) ports to the internet.
 
 ## What the installer verifies
 
-On either route, with no existing gateway credential, **Imp Direct WSS is
-ready** means setup verified authentication and handed off a new token.
+For a new credential, the Direct provisioner checks authentication before
+displaying the WSS URL and pairing token, plus a connection code if supported.
 Directly addressed servers are checked via public DNS. On NAT, the check uses
 the local Caddy listener with the public hostname and normal TLS validation.
 Certificate issuance over TCP 443 shows that the CA reached Caddy, but the
-loopback check can't prove desktop reachability. For NAT, pair and check from a
-desktop outside the router's network.
+loopback check can't prove desktop reachability or verify the router's port
+forward. Pair from a desktop outside the router's network, not from the
+server or another machine on the same LAN. Neither check proves live game data.
 
 ## Direct desktop configuration
 
@@ -77,15 +82,19 @@ server file, proxy configuration, log, screenshot, or support message.
    Connection → Manage**. Choose **On another computer or server → Use
    remote Imp credentials**. In [v0.5.4](../docs/install-windows.md#published-v054),
    open the manager via Settings and select **Direct** instead.
-2. Enter `wss://imp.example.com/state` (with your hostname) in **WSS state URL**.
-   The URL must use `wss://`, end in `/state`, and have no user info, query, or
-   fragment. Paste the 43-character token separately into **Pairing token**.
-3. Select **Save and connect**. Imp saves the settings and reconnects the HUD
-   to the new endpoint in the same session, without restarting. With a
-   published installer up to v0.9.0, select **Save**, then use **Quit Imp** in
-   the tray and reopen Imp instead. Saving does not test the connection or
-   rotate the server credential. The native desktop stores the token, but the
-   settings form does not display it.
+2. If the provisioner showed a code and your desktop supports it, paste it
+   in **Connection code** and [review the decoded endpoint](#connection-codes).
+   Otherwise choose **Enter URL and token manually** if shown, enter
+   `wss://imp.example.com/state` (with your hostname) in **WSS state URL**,
+   and paste the 43-character token separately into **Pairing token**.
+   The URL must use `wss://`, end in `/state`, and have no user info, query,
+   or fragment.
+3. From v0.11.0, select **Save and connect** without restarting Imp. In
+   v0.10.0 you can also use **Save and connect** unless switching from
+   Managed SSH. In that case, or with a published installer up to v0.9.0,
+   use **Save**, then **Quit Imp** in the tray and reopen Imp. Saving does
+   not test the connection or rotate the server credential. The native
+   desktop stores the token, but the settings form does not display it.
 4. With Imp capture loaded before login and GMCP working in TinyFugue, play
    in the intended world. You're done when Imp shows the right character and
    their vitals visibly update in ordinary play. **Waiting for game data** or
@@ -180,8 +189,10 @@ code reached you over an untrusted channel, treat the token as exposed and rotat
 
 - Re-running the installer with a retained credential doesn't print the token,
   rotate it, enable Direct, or verify the requested hostname. Keep using the
-  existing URL and token. Running `setup` again does not recover the token.
-  Don't delete `gateway.env` to force a new handoff or replace the digest by hand.
+  existing URL and token. A retained install is not authorization to rotate
+  or to use a hostname that wasn't applied to the edge. Running `setup` again
+  does not recover the token. Don't delete `gateway.env` to force a new handoff
+  or replace the digest by hand.
 - If connection fails, run `~/.local/bin/imp-direct-wss status` as the installed
   Linux user. It reports local configuration, service state and minimal health
   without revealing the token. Local health doesn't prove the public edge works.
