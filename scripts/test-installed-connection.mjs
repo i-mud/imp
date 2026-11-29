@@ -1981,8 +1981,12 @@ const phases = {
     await closeSettings();
     await hudShows('Browser Active Fixture', 67);
     ok(
-      await evaluate(`JSON.stringify(window.managedCheckFixture.sockets) === '["/state"]'`),
-      'Direct code entry opened or replaced a consumer',
+      await evaluate(`(() => {
+        const { sockets, closed, saves } = window.managedCheckFixture;
+        return sockets.length === 1 + saves && closed.length === saves &&
+          [...sockets, ...closed].every((path) => path === '/state');
+      })()`),
+      'A browser save failed to restore only the intact fixture consumer',
     );
   },
 
