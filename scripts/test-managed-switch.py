@@ -377,7 +377,7 @@ async def source(root, servers, processes, harness, offline):
 
         async def snapshot(socket, label, hp_delta=0):
             frame = await receive(socket, "snapshot")
-            entry = manifest[label]
+            entry = manifest["local" if label == "l" else label]
             assert frame["context"] == entry["context"]
             assert frame["state"]["character"]["name"] == entry["name"]
             assert frame["state"]["character"]["hp"]["current"] == entry["hp"] + hp_delta
