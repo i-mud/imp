@@ -1144,6 +1144,10 @@ def exercise(harness, root, server, startup=None):
                 probe.sendall(b"owned by fixture")
                 accepted.settimeout(3)
                 assert accepted.recv(64) == b"owned by fixture"
+                # This synthetic probe must not leave TIME_WAIT on the shared port
+                # before the next fixture verifies that it can bind there.
+                linger = "HH" if os.name == "nt" else "ii"
+                accepted.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger, 1, 0))
         case("legacy-alias", "live", mode="live", alias=True, explicit=False)
         # The jump key can reach only sshd; only the target key can reach the relay.
         case("foreground-proxy-jump", "live", mode="live", alias=True, explicit=False,
