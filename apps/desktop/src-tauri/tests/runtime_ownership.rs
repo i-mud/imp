@@ -867,6 +867,9 @@ fn managed_supervisor_retires_owned_tree() {
     let services = ["node", "gateway"].map(|role| Process::read(&directory.path().join(role)));
     root.assert_serving();
     descendant.assert_serving();
+    for process in [&root, &descendant] {
+        assert!(TcpListener::bind(("127.0.0.1", process.port)).is_err());
+    }
     for process in &services {
         process.assert_serving();
     }
@@ -879,13 +882,14 @@ fn managed_supervisor_retires_owned_tree() {
     assert!(parent.child.try_wait().unwrap().is_none());
     for process in [&root, &descendant] {
         assert!(!process.alive(), "managed pid={} survived", process.pid);
-        // A fresh connect tests listening without assuming the port can already be rebound.
-        let error = TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], process.port)),
-            Duration::from_millis(250),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        // Connecting to a closed Windows port can time out instead of refusing.
+        // Prove release by reacquiring the same port, as in the primitive fixture.
+        let _listener = TcpListener::bind(("127.0.0.1", process.port)).unwrap_or_else(|error| {
+            panic!(
+                "managed port {} is still unavailable: {error}",
+                process.port
+            )
+        });
         #[cfg(target_os = "linux")]
         assert!(
             process.reaped(),
