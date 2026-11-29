@@ -10,6 +10,16 @@ public release versions.
 
 No changes yet.
 
+## [0.10.0] - 2026-11-29
+
+### Bug Fixes
+
+- reject stale connection saves before admission ([86724ef](https://github.com/i-mud/imp/commit/86724ef5cbb71cd9e42e727afe1a9ce12115a4bd))
+
+### Features
+
+- apply Local External and Direct connections without restarting ([c9b3bf9](https://github.com/i-mud/imp/commit/c9b3bf9abf3f10cdd3fde9a137ee29efd7a2942d))
+
 ## [0.9.0] - 2026-11-28
 
 ### Features
