@@ -209,8 +209,9 @@ code reached you over an untrusted channel, treat the token as exposed and rotat
   in the Connection dialog and save it, then confirm **Remove credentials
   and connect** (called **Remove credentials and save** in older releases).
   **Cancel** keeps the saved Direct configuration.
-  Published v0.10.0 switches to Local or External immediately. Switching to
-  a server login in v0.10.0, or to any route in v0.9.0, applies on restart.
+  From v0.11.0, switching from Direct to an eligible server login also
+  applies live. That switch requires a restart in v0.10.0, and all changes
+  require a restart in v0.9.0.
   This removes the saved URL and token on this desktop only; it does not
   revoke the token or stop the server. Returning to Direct requires entering
   both fields again. If no authorized copy of the token remains, rotate it on

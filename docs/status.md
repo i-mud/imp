@@ -201,9 +201,9 @@ Published-artifact gameplay acceptance and independent player onboarding
 remain outstanding (29.7).
 
 **29.5b, published in v0.10.0: live switching without owned gameplay
-processes.** **Save and connect** is one native transaction: it checks the
-page generation and the existing save admission, validates and atomically
-persists the exact update, and applies that same configuration as the running
+processes ([PR #76](https://github.com/i-mud/imp/pull/76)).** **Save and connect**
+is one native transaction: it checks the page generation and save admission,
+validates and atomically persists the exact update, and applies it as the running
 route when neither it nor the running route is Managed SSH. First setup,
 Local, External SSH and Direct WSS switches, a changed Direct endpoint and a
 same-endpoint replacement token therefore apply without restarting Imp. The
@@ -250,22 +250,50 @@ so it proves the WebView's socket targets, not authentication; authenticated
 Direct switching is source-fixture evidence. The installed gate runs without
 the producer-side gateway. These are historical 29.5b results.
 
-**29.5c: Managed SSH live activation (not published).** Part A
-([PR #77](https://github.com/i-mud/imp/pull/77)) proved confirmed retirement of
+**29.5c: Managed SSH live activation, published in [v0.11.0](https://github.com/i-mud/imp/releases/tag/v0.11.0).**
+Part A ([PR #77](https://github.com/i-mud/imp/pull/77)) proved confirmed retirement of
 the production supervisor, contained child tree, stderr reader and owned
 listeners while independent processes survived. Hosted fixture shutdown
 took 20.182 ms on Linux and 39.951 ms on Windows; the one- and four-second
 budgets were unchanged. This did not enable live changes or authenticate a
 gameplay transition.
 
-Part B applies supported changes involving Managed SSH with **Save and
-connect**. An occupied forwarding port or unconfirmed retirement can block
-activation. The new HUD page gets only the selected route; an unavailable
-replacement never falls back to the old server. Startup adoption is
-unchanged. Shared-port probes and successful checks still do not attribute
-subsequent gameplay streams. The earlier intermittent Windows SSH fixture
-startup failure is unexplained and is not attributed to the application.
-Published-artifact and independent onboarding acceptance remain in 29.7.
+Part B ([PR #78](https://github.com/i-mud/imp/pull/78)) applies eligible
+Managed SSH changes with **Save and connect**. An occupied forwarding port
+or unconfirmed retirement can block activation. A gameplay retirement
+fault leaves a successfully saved candidate on disk but prevents the old
+page from resuming. The HUD boots with only the selected route's authority;
+an unavailable replacement never falls back to the old server.
+
+- **Native and renderer:** The final correction passed 142 native tests,
+  17 ownership tests and 21 focused renderer cases locally, including
+  faults before admission, during persistence and at the activation
+  decision, distinct diagnostic faults, and reload without socket authority.
+- **Authenticated source fixtures:** [CI](https://github.com/i-mud/imp/actions/runs/46285399031)
+  and [Windows Build](https://github.com/i-mud/imp/actions/runs/46285399004) passed on
+  signed head `0eb6f6169c93310b2c8c01264af5f5958d3d93e8`. Both platforms
+  passed 20 stock OpenSSH diagnostic cases and authenticated switches between
+  distinguishable relay contexts. Controlled A-to-B retirement and
+  save-to-fresh-state were 20.150 ms and 227 ms on Linux, and 26.948 ms and
+  719 ms on Windows. These are controlled source-fixture timings, not
+  installed UI latency or WAN guarantees.
+- **Installed candidate:** All 14 existing NSIS/WebView2 phases and the
+  Managed round trip passed. The latter verified the same desktop process,
+  selective retirement, independent service survival, distinct A/B state,
+  no carried action authority, and delivery of the explicitly invoked
+  B action once. The suite checked fixture and WebView2 policy cleanup.
+  An earlier intermittent Windows diagnostic fixture startup failure
+  remains unexplained and is not attributed to the application.
+
+Startup adoption is unchanged. Shared-port probes do not reserve the port,
+prove ownership or attribute subsequent gameplay streams. Windows can
+permit listener sharing. The installed round trip did not exercise an
+injected retirement timeout, a concurrent producer-side gateway, or a
+separate authenticated username-only change; native and renderer tests
+cover the fault semantics, and separate ownership tests cover the gateway.
+The PR-built installer is not published-artifact acceptance. Slice 29.5
+is complete; published-artifact and independent onboarding acceptance
+remain in 29.7.
 
 ## Slice 28 — External Alpha Readiness
 

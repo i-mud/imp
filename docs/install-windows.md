@@ -44,11 +44,11 @@ one. Closing the dialog does not save anything.
 Published installers up to v0.9.0 apply a change only after a restart: select
 **Save**, choose **Quit Imp** in the tray, then reopen Imp.
 
-Published v0.10.0 applies Local, External SSH and Direct WSS changes with
-**Save and connect**. Changes to or from a server login (Managed SSH) still
+In v0.10.0, Local, External SSH and Direct WSS changes use **Save and connect**
+when they don't involve a server login. Changes to or from Managed SSH still
 require quitting and reopening Imp in that release.
 
-Source builds with Managed live activation use **Save and connect** for all
+From v0.11.0, use **Save and connect** for all
 four routes. The HUD reloads in the same Imp process and shows whether the
 selected connection works. Wait for any pending action before saving. When
 switching to a server login, stop another tunnel using port `8789` first.
