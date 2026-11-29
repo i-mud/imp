@@ -10,6 +10,12 @@ public release versions.
 
 No changes yet.
 
+## [0.12.0] - 2026-11-29
+
+### Features
+
+- simplify remote server installation and onboarding ([ddc7426](https://github.com/i-mud/imp/commit/ddc7426907a1cfcf4bb17cf490cc4e96fb754e05))
+
 ## [0.11.0] - 2026-11-29
 
 ### Features
