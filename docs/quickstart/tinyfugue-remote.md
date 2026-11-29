@@ -69,7 +69,7 @@ independent of the official GitHub release.
   fi
 
   tar -xzf "$archive"
-  cd -- "imp-server-$version"
+  cd -- "$work_dir/imp-server-$version"
   installing=1
   ./install.sh
   installing=0

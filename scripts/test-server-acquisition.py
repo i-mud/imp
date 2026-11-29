@@ -98,6 +98,10 @@ exec "$REAL_TAR" "$@"
         self.collision.mkdir()
         self.canary = '#!/usr/bin/env bash\nprintf "wrong installer\\n" >> "$TRACE"\nexit 1\n'
         executable(self.collision / "install.sh", self.canary)
+        self.cdpath = tmp / "other location"
+        (self.cdpath / BUNDLE).mkdir(parents=True)
+        self.other_installer = self.cdpath / BUNDLE / "install.sh"
+        executable(self.other_installer, self.canary)
         for name in (ARCHIVE, SUMS, ".imp-server.keep"):
             (self.home / name).write_text(name, encoding="utf-8")
 
@@ -105,6 +109,7 @@ exec "$REAL_TAR" "$@"
         self.assertEqual(self.trace.read_text(encoding="utf-8").splitlines(), expected)
         self.assertEqual({path.name for path in self.home.iterdir()}, {BUNDLE, ARCHIVE, SUMS, ".imp-server.keep"})
         self.assertEqual((self.collision / "install.sh").read_text(encoding="utf-8"), self.canary)
+        self.assertEqual(self.other_installer.read_text(encoding="utf-8"), self.canary)
         for name in (ARCHIVE, SUMS, ".imp-server.keep"):
             self.assertEqual((self.home / name).read_text(encoding="utf-8"), name)
 
@@ -117,10 +122,19 @@ exec "$REAL_TAR" "$@"
         self.assert_trace(expected)
 
     def test_verified_archive_in_installer_terminal(self):
+        for command, env in (
+            (self.command, {**self.env, "CDPATH": str(self.cdpath)}),
+            (["bash", "-c", 'CDPATH=$1\n' + self.command[2], "bash", str(self.cdpath)], self.env),
+        ):
+            with self.subTest(inherited="CDPATH" in env):
+                self.trace.write_text("", encoding="utf-8")
+                self.check_installer_terminal(command, env)
+
+    def check_installer_terminal(self, command, env):
         master, slave = pty.openpty()
         with os.fdopen(master, "rb", buffering=0) as terminal:
             with os.fdopen(slave, "rb", buffering=0) as tty:
-                process = subprocess.Popen(self.command, cwd=self.home, env=self.env,
+                process = subprocess.Popen(command, cwd=self.home, env=env,
                                            stdin=tty, stdout=tty, stderr=tty)
             try:
                 expect(terminal, b"Enter the matching official release tag (vX.Y.Z): ")
@@ -136,7 +150,7 @@ exec "$REAL_TAR" "$@"
 
     def test_failed_install_keeps_verified_bundle_for_recovery(self):
         result = subprocess.run(
-            self.command, cwd=self.home, env={**self.env, "FAIL_INSTALL": "1"},
+            self.command, cwd=self.home, env={**self.env, "FAIL_INSTALL": "1", "CDPATH": str(self.cdpath)},
             input=f"{TAG}\n", text=True, capture_output=True, timeout=10,
         )
         self.assertEqual(result.returncode, 42)
@@ -144,6 +158,8 @@ exec "$REAL_TAR" "$@"
         self.assertIn(f"Verified bundle retained at {retained / BUNDLE} for recovery.", result.stderr)
         self.assertTrue((retained / BUNDLE / "install.sh").is_file())
         self.assertEqual((retained / ARCHIVE).read_bytes(), self.archive.read_bytes())
+        self.assertEqual(self.trace.read_text(encoding="utf-8").splitlines(), [ARCHIVE, SUMS, "tar"])
+        self.assertEqual(self.other_installer.read_text(encoding="utf-8"), self.canary)
 
     def test_rejects_nonrelease_tags(self):
         for tag in ("", "latest", "0.11.0", "v0.11.0-rc.1", "v00.11.0", " v0.11.0", "v0.11.0/../other"):

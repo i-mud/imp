@@ -253,9 +253,10 @@ didn't start or restart the services or stop ones that were already running.
 - **TinyFugue:** Have the operator check `imp-feed.service` and whether the
   relay sees a producer and snapshot. An `fwrite` error points to a feed or
   spool problem even if TinyFugue keeps running. With a producer but no
-  and [GMCP supplies character identity and vitals](../integrations/tinyfugue/README.md#gmcp-login-and-character-identity).
-  Confirm the [actual executable and startup file](../integrations/tinyfugue/README.md#prerequisites);
-  installing the hook doesn't load it into an already-running session.
+  character, confirm the [actual executable and startup file](../integrations/tinyfugue/README.md#prerequisites).
+  Verify that the Imp capture hook loads before connection or login commands
+  and that [GMCP supplies character identity and vitals](../integrations/tinyfugue/README.md#gmcp-login-and-character-identity).
+  Installing the hook doesn't load it into an already-running session.
 
 For server commands and remedies, see [common failure diagnostics](../deploy/operator-reference.md#common-failure-diagnostics)
 and [deployment checks](../deploy/operator-reference.md#verifying-the-deployment).

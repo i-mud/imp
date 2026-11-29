@@ -123,8 +123,8 @@ Direct WSS pairing token (shown once; not stored):
 ```
 
 Setup without `--public-url` prints no code. If the verified URL can't be
-represented, the server says `A connection code is unavailable for this URL;
-enter the URL and token separately.` and prints only the token.
+represented, the server prints the token but no code. Enter the URL and
+token separately. Older bundles may use different wording for this fallback.
 
 **A connection code contains the reusable pairing token.** The terminal shows
 the same credential twice for compatibility with older desktops. Anyone

@@ -99,7 +99,7 @@ After verifying the archive, extract it and enter the bundle directory:
 
 ```bash
 tar -xzf imp-server-VERSION-linux-x86_64.tar.gz
-cd imp-server-VERSION
+cd -- ./imp-server-VERSION
 ```
 
 For a fresh interactive install, run the following once, adding `--tf-startup
