@@ -394,6 +394,60 @@ it('retires the old consumer on stale even when an equivalent save did not pause
   expect(sockets).toEqual([state]);
 });
 
+it.each(['restart_required', 'unchanged'] as const)(
+  'retires the page on %s with an unconfirmed gameplay retirement',
+  async (outcome) => {
+    const paused = outcome === 'restart_required';
+    const committed = Promise.withResolvers<SaveOutcome>();
+    serve(
+      paused
+        ? DIRECT_CONFIG
+        : { mode: 'local', stateUrl: MANAGED_CONFIG.stateUrl, authenticationToken: null },
+      paused ? DIRECT : EXTERNAL,
+      () => committed.promise,
+    );
+    await boot();
+    const state = sockets[0]!;
+    let closesAtReload = 0;
+    native.reload.mockImplementation(() => {
+      closesAtReload = state.close.mock.calls.length;
+    });
+
+    await openManager();
+    if (paused) await saveExternalFromDirect();
+    else await click('.connection-dialog button[type="submit"]');
+    expect(saves().map(([, args]) => args.connect)).toEqual([paused]);
+    expect(state.close).toHaveBeenCalledTimes(paused ? 1 : 0);
+
+    const routeIssue = 'gameplay_retirement_unconfirmed';
+    committed.resolve({
+      outcome,
+      settings: { running: null, saved: EXTERNAL, pendingRestart: paused, routeIssue },
+    });
+    await committed.promise;
+    await settle();
+    expect(native.reload).toHaveBeenCalledOnce();
+    expect(closesAtReload).toBe(1);
+    expect(sockets).toEqual([state]);
+    expect(submitButton()?.disabled).toBe(true);
+
+    await unmount(app!);
+    serve(
+      { mode: 'unavailable', stateUrl: null, authenticationToken: null, routeIssue },
+      null,
+      () => {
+        throw new Error('Unexpected save');
+      },
+      6,
+    );
+    await boot();
+    expect(sockets).toEqual([state]);
+    expect(document.body.textContent).toContain(
+      'Imp could not confirm that the previous SSH tunnel stopped.',
+    );
+  },
+);
+
 it.each([
   ['External', EXTERNAL, { mode: 'local', stateUrl: MANAGED_CONFIG.stateUrl, authenticationToken: null }],
   ['Managed alias', MANAGED, MANAGED_CONFIG],
@@ -609,7 +663,6 @@ it.each([
   },
 );
 
-// Last: the native fault is an app-lifetime latch in this module instance.
 it('restores a native retirement fault on a new page before it can check or save', async () => {
   serve(DIRECT_CONFIG, DIRECT, () => {
     throw new Error('a faulted page saved');
@@ -620,11 +673,13 @@ it('restores a native retirement fault on a new page before it can check or save
   );
   await restoreManagedCheckState();
   await boot();
+  expect(sockets.map((socket) => socket.url)).toEqual([DIRECT.remoteUrl]);
   const warning = document.querySelector('.connection-check-warning');
   expect(warning?.textContent).toContain('Quit and reopen Imp before checking or saving connections.');
 
   await openManager();
   expect(document.querySelector('#managed-check-restart-required')).not.toBeNull();
+  expect(document.querySelector('#connection-route-issue')).toBeNull();
   expect(submitButton()?.disabled).toBe(true);
   flushSync(() =>
     document

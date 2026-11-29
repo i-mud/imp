@@ -381,6 +381,10 @@
       connectionSaveError = 'Could not save native connection settings.';
       return false;
     }
+    if ('settings' in result && result.settings.routeIssue === GAMEPLAY_RETIREMENT_UNCONFIRMED) {
+      connectionSettings = result.settings;
+      return replacePage(connect);
+    }
     if (result.outcome === 'saved_not_activated') {
       connectionSettings = { ...result.settings, routeIssue: result.error };
       return replacePage(connect);

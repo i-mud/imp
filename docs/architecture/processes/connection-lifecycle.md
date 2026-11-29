@@ -30,8 +30,8 @@ known values but must mark them as not fresh.
 An unconfigured or unavailable native consumer starts no connection
 lifecycle. The HUD can open connection settings without polling a relay or
 dispatching actions. Saving can replace the consumed route only through
-[live route replacement](#live-route-replacement); Managed SSH changes still
-wait for the next application launch. See [native configuration](managed-runtime.md#desktop-tunnel-boundary).
+[live route replacement](#live-route-replacement), including Managed SSH.
+See [native configuration](managed-runtime.md#desktop-tunnel-boundary).
 
 ```
 idle
@@ -157,12 +157,12 @@ route before making the new one:
    validates and preflights the exact update, persists it, and attempts live
    activation. At cutover, the previous page generation is revoked before
    any Managed ownership is retired.
-4. `activated`, `stale`, `saved_not_activated` or an ambiguous live reply:
-   reload the page, never resume. The
-   `HudStore` with an empty model, so the old character, context, `seq`
-   high-water mark, feed state, text, feedback and alert baselines are gone, and
-   actions wait for a context received on the new route. A failed reload leaves
-   the page retired and asks the player to restart Imp.
+4. `activated`, `stale`, `saved_not_activated`, a reply reporting a gameplay
+   retirement fault, or an ambiguous live reply: reload the page, never resume.
+   The new page builds a `HudStore` with an empty model, so the old character,
+   context, `seq` high-water mark, feed state, text, feedback and alert
+   baselines are gone. Actions wait for context received on the new route.
+   A failed reload leaves the page retired and asks the player to restart Imp.
 5. `unchanged`, `restart_required` or a definitive pre-cutover `refused`:
    restart the same source on the same route only if it was paused and the
    route is still usable. Its first `connecting` event clears actionable
@@ -221,11 +221,14 @@ An already admitted create may race the stop, within Part A containment.
 | Replacement offline or login fails                                                | Candidate is the running selection | Revoked; only replacement retries                       |
 | Lost live IPC reply or failed reload                                              | Native outcome stands              | Old page remains inert; quit and reopen if reload fails |
 
-Gameplay retirement faults survive reload and block new checks and saves
-independently of Managed diagnostic faults. A new page with a gameplay fault
-gets no socket authority; diagnostic retirement by itself does not retire
-the running gameplay route. Neither cancellation nor a compatible listener
-is evidence that a process retired.
+If native observes a gameplay retirement fault at the post-save activation
+decision, it returns `saved_not_activated` and fences the old page. The renderer
+never resumes on a summary or refusal that reports the fault. A fault that
+latches later cannot change an earlier reply: native then denies new Managed
+socket opens and refuses checks and saves. The fault survives reload; a new
+page gets no socket authority. A separate Managed diagnostic retirement fault
+blocks checks and saves but does not itself retire the gameplay route.
+Neither cancellation nor a compatible listener is evidence of retirement.
 
 ## One-shot Managed SSH diagnostic
 

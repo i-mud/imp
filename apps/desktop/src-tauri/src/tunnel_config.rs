@@ -471,6 +471,8 @@ pub struct ConnectionConfigStore {
     gameplay_fault: Arc<AtomicBool>,
     forward_port: u16,
     persist: PersistConfig,
+    #[cfg(test)]
+    before_activation: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct StoreState {
@@ -523,6 +525,8 @@ impl ConnectionConfigStore {
             gameplay_fault: Arc::default(),
             forward_port: SSH_FORWARD_PORT,
             persist: persist_config,
+            #[cfg(test)]
+            before_activation: None,
         }
     }
 
@@ -703,18 +707,22 @@ impl ConnectionConfigStore {
         {
             let mut state = self.state.lock();
             state.next = Some(updated.clone());
-            if self.route_issue(&state) == Some(RouteIssue::GameplayRetirementUnconfirmed) {
-                let error = RouteIssue::GameplayRetirementUnconfirmed;
-                if let Some(next) = next {
-                    state.generation = next;
-                }
-                return Ok(SaveOutcome::SavedNotActivated {
-                    settings: self.summary(&state),
-                    error,
-                });
+            #[cfg(test)]
+            if let Some(before_activation) = &self.before_activation {
+                before_activation();
             }
             let Some(next) = activate.filter(|_| reservation.allows_activation()) else {
                 let settings = self.summary(&state);
+                // Classify the reply using the same fault snapshot as its settings.
+                // The worker can latch its fault while admission is being decided.
+                if let Some(error @ RouteIssue::GameplayRetirementUnconfirmed) =
+                    settings.route_issue
+                {
+                    if let Some(next) = next {
+                        state.generation = next;
+                    }
+                    return Ok(SaveOutcome::SavedNotActivated { settings, error });
+                }
                 return Ok(if unchanged && settings.route_issue.is_none() {
                     SaveOutcome::Unchanged { settings }
                 } else {
@@ -2509,6 +2517,10 @@ mod tests {
             CheckResult::RetirementUnconfirmed
         );
         assert_refused(&check, "retirement_unconfirmed");
+        let settings = store.settings().unwrap();
+        assert_eq!(settings.running.unwrap().mode, TunnelMode::Local);
+        assert!(settings.route_issue.is_none());
+        assert_eq!(store.state.lock().generation, current);
 
         let gameplay = Arc::new(ManagedCheck::default());
         gameplay
@@ -2542,16 +2554,44 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_orders_activation_and_page_boot_sees_only_the_finished_route() {
+    fn persisted_save_orders_shutdown_and_gameplay_faults_before_cutover() {
         use std::sync::mpsc;
 
-        for shutdown_wins in [true, false] {
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Activate,
+            Shutdown,
+            FaultDuringPersist,
+            FaultAtAdmissionDecision,
+        }
+        use Boundary::*;
+        for boundary in [
+            Activate,
+            Shutdown,
+            FaultDuringPersist,
+            FaultAtAdmissionDecision,
+        ] {
+            let faulted = matches!(boundary, FaultDuringPersist | FaultAtAdmissionDecision);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tunnel.json");
-            persist_config(&path, &mode_update_config(TunnelMode::Local), true).unwrap();
-            let mut store = ConnectionConfigStore::new(path.clone(), load(&path));
-            store.persist = gated_persist;
+            let running = if faulted {
+                TunnelMode::Managed
+            } else {
+                TunnelMode::Local
+            };
+            persist_config(&path, &mode_update_config(running), true).unwrap();
+            let previous_bytes = std::fs::read(&path).unwrap();
             let check = Arc::new(ManagedCheck::default());
+            let fault = check.gameplay_fault_flag();
+            let old = TunnelSupervisor::inactive();
+            let mut store = ConnectionConfigStore::new(path.clone(), load(&path))
+                .with_tunnel(Arc::clone(&old), Arc::clone(&fault));
+            if matches!(boundary, FaultAtAdmissionDecision) {
+                let fault = Arc::clone(&fault);
+                store.before_activation =
+                    Some(Box::new(move || fault.store(true, Ordering::Release)));
+            }
+            store.persist = gated_persist;
             let (entered, persisting) = mpsc::sync_channel(0);
             let (release, released) = mpsc::sync_channel(0);
             *GATED_PERSIST.lock().unwrap() = Some((entered, released));
@@ -2570,25 +2610,69 @@ mod tests {
                 });
                 persisting.recv().unwrap();
                 assert!(store.state.try_lock().is_some());
-                if shutdown_wins {
-                    // Shutdown can begin during I/O, but sees the admitted save.
-                    assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
+                assert_eq!(std::fs::read(&path).unwrap(), previous_bytes);
+                match boundary {
+                    Shutdown => assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait),
+                    FaultDuringPersist => fault.store(true, Ordering::Release),
+                    _ => {}
                 }
                 let booting = scope.spawn(|| page(&store));
                 release.send(()).unwrap();
                 (saving.join().unwrap(), booting.join().unwrap())
             });
 
-            assert_eq!(check.shutdown(), ShutdownOutcome::Retired);
-            assert_eq!(
-                load(&path),
-                LoadedConfig::Configured(mode_update_config(TunnelMode::External))
-            );
-            if shutdown_wins {
+            let saved = b"{\n  \"mode\": \"external\"\n}\n";
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+            if faulted {
+                assert!(
+                    matches!(
+                        outcome,
+                        SaveOutcome::SavedNotActivated {
+                            settings,
+                            error: RouteIssue::GameplayRetirementUnconfirmed,
+                        } if settings.pending_restart
+                            && settings.running.is_none()
+                            && settings.saved.as_ref().is_some_and(|saved| saved.mode == TunnelMode::External)
+                            && settings.route_issue == Some(RouteIssue::GameplayRetirementUnconfirmed)
+                    ),
+                    "{boundary:?}"
+                );
+                assert_eq!(generation, page_generation + 2);
+                assert_eq!(runtime["mode"], "unavailable");
+                assert!(runtime["stateUrl"].is_null() && runtime["authenticationToken"].is_null());
+                assert!(!store.managed_gameplay_ready(generation));
+                assert!(store.tunnel_status(Some(generation)).is_none());
+                assert!(Arc::ptr_eq(&store.selected_tunnel(), &old));
+                assert_eq!(
+                    store
+                        .apply(&check, page_generation, local_update(), true)
+                        .unwrap(),
+                    SaveOutcome::Stale
+                );
+                assert_eq!(
+                    store
+                        .apply(&check, generation, local_update(), true)
+                        .unwrap(),
+                    SaveOutcome::Refused {
+                        error: "gameplay_retirement_unconfirmed".into()
+                    }
+                );
+                assert_eq!(
+                    check.run_with(1, serde_json::json!({"sshTarget": "fixture"}), |_, _, _| {
+                        panic!("faulted admission ran a diagnostic")
+                    }),
+                    CheckResult::GameplayRetirementUnconfirmed
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+            } else if matches!(boundary, Shutdown) {
                 assert!(matches!(
                     outcome,
-                    SaveOutcome::RestartRequired { settings } if settings.pending_restart
+                    SaveOutcome::RestartRequired { settings }
+                        if settings.pending_restart
+                            && settings.route_issue.is_none()
+                            && settings.running.as_ref().is_some_and(|running| running.mode == TunnelMode::Local)
                 ));
+                assert!(Arc::ptr_eq(&store.selected_tunnel(), &old));
                 assert!(runtime["stateUrl"].is_null());
                 assert_eq!(generation, page_generation + 1);
             } else {
@@ -2599,6 +2683,7 @@ mod tests {
                 );
                 assert_eq!(generation, page_generation + 2);
             }
+            assert_eq!(check.shutdown(), ShutdownOutcome::Retired);
         }
     }
 
@@ -2675,10 +2760,19 @@ mod tests {
         persist_config(&path, &config, true).unwrap();
         let check = Arc::new(ManagedCheck::default());
         let fault = check.gameplay_fault_flag();
-        let store = ConnectionConfigStore::new(path, LoadedConfig::Configured(config))
+        let bytes = std::fs::read(&path).unwrap();
+        let store = ConnectionConfigStore::new(path.clone(), LoadedConfig::Configured(config))
             .with_tunnel(TunnelSupervisor::inactive(), Arc::clone(&fault));
         let old = store.boot().unwrap().generation;
         fault.store(true, Ordering::Release);
+        assert_eq!(
+            store.apply(&check, old, local_update(), true).unwrap(),
+            SaveOutcome::Refused {
+                error: "gameplay_retirement_unconfirmed".into()
+            }
+        );
+        assert_eq!(store.state.lock().generation, old);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(!store.managed_gameplay_ready(old));
         let replacement = store.boot().unwrap();
         assert_eq!(

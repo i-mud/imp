@@ -160,9 +160,9 @@ represent, a server run without `--public-url`, or a credential retained from
 an earlier handoff. Re-running setup with a retained credential prints no token
 or code, and a code can't be rebuilt from the server; rotate deliberately (see
 below) to obtain a new one. Rotation invalidates every previously issued
-code and token for all desktops, and a replacement code goes through the same
-paste, review, save and restart. A code that failed to save can still be used
-later; a lost one needs rotation.
+code and token for all desktops. Paste and review the replacement, then select
+**Save and connect** (**Save** and restart on v0.9.0). A code that failed to
+save can still be used later; a lost one needs rotation.
 
 Clearing the desktop's saved Direct credential works as for a manual token and
 neither revokes a code nor stops the server. Hold the printed code only as
