@@ -1166,9 +1166,15 @@ retirement and shared-port conditions allow. Slice 29.5 is complete.
 See [status](status.md#slice-29---connection-onboarding) for the native,
 OpenSSH and pre-release installer evidence and its limits.
 
-The other increments remain separate: 29.6 remote install simplification
-and 29.7 published-artifact acceptance and independent onboarding. Verify the matching
-published Windows installer and server bundle through ordinary play,
+**29.6: remote installer simplification (published in [v0.12.0](https://github.com/i-mud/imp/releases/tag/v0.12.0)).**
+The [remote quick start](quickstart/tinyfugue-remote.md) verifies a selected
+release before running its installer. The installer reports startup-hook and
+service outcomes and gives connection-specific desktop steps. See
+[implementation status](status.md#296---remote-installer-simplification)
+for evidence and remaining prerequisites.
+
+**29.7 remains open:** Verify the matching published Windows installer and
+server bundle through ordinary play,
 then record independent outcomes on each priority route. Those gates and the
 [Slice 28 pilot conditions](#slice-28---external-alpha-readiness) are unchanged.
 

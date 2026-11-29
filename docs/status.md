@@ -295,6 +295,37 @@ The PR-built installer is not published-artifact acceptance. Slice 29.5
 is complete; published-artifact and independent onboarding acceptance
 remain in 29.7.
 
+### 29.6 - Remote installer simplification
+
+**Complete in [PR #80](https://github.com/i-mud/imp/pull/80), published in
+[v0.12.0](https://github.com/i-mud/imp/releases/tag/v0.12.0).** The remote
+quick start downloads the archive and its exact matching checksum from one
+selected release. It verifies before extracting and runs the installer in
+the verified private directory, even with `CDPATH` set. A failed install
+retains the verified bundle and returns the installer exit status.
+
+For fresh SSH, two manual downloads and four shell commands became one
+paste and one tag entry, with the same installer route choice. The underlying
+operations still run; no onboarding time was measured. The installer
+distinguishes enabled and active services, optional loopback health, hook
+insertion or review, and unverified gameplay. It gives route-specific desktop
+steps and preserves existing connections and credentials on ordinary upgrades.
+
+The synthetic acquisition fixture reproduced execution of the unrelated
+installer on the reviewed block with inherited and shell-local `CDPATH`;
+both cases passed after correction. Frozen candidate acceptance covered
+isolated user systemd, startup integration, Direct and NAT fixtures, upgrades,
+rollback and INT/TERM/HUP. [CI](https://github.com/i-mud/imp/actions/runs/46302342236)
+and [Windows Build](https://github.com/i-mud/imp/actions/runs/46302342188)
+passed on the final signed PR head.
+
+Players still need a supported GMCP-capable TinyFugue build, the actual startup
+file and early capture load, and trusted SSH login or explicit Direct setup.
+Direct still requires operator-managed DNS and firewall configuration;
+residential NAT also needs TCP 443 forwarding and an outside-network check.
+Published-artifact gameplay and independent onboarding remain in 29.7.
+Slice 28 recruitment gates are unchanged.
+
 ## Slice 28 — External Alpha Readiness
 
 **In progress.** The 28.0 audit is complete; it inspected
