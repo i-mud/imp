@@ -22,11 +22,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tunnel_config::{ManagedDestination, SshDestination};
 
-fn worker(record: &Path, grandchild: Option<&Path>, escape: bool, stdin_control: bool) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+fn worker(record: &Path, grandchild: Option<&Path>, escape: bool, stdin_control: bool, port: u16) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let token = format!(
         "{:x}-{:x}",
         std::process::id(),
@@ -251,6 +251,82 @@ fn managed_check(args: &[std::ffi::OsString]) {
     }
 }
 
+fn managed_supervisor(directory: &Path) {
+    let executable = std::env::current_exe().unwrap();
+    let desktop = runtime::RuntimeOwner::new().unwrap();
+    let services = ["node", "gateway"].map(|role| {
+        let mut command = Command::new(&executable);
+        command.arg("worker").arg(directory.join(role));
+        desktop
+            .spawn(
+                command.get_program(),
+                command.get_args(),
+                runtime::RuntimeStdout::Null,
+            )
+            .unwrap()
+    });
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    let mut command = Command::new(executable);
+    command
+        .arg("managed-worker")
+        .arg(directory)
+        .arg(port.to_string());
+    drop(reserved);
+    let supervisor = tunnel::TunnelSupervisor::managed_command(command, port);
+    for byte in io::stdin().lock().bytes() {
+        match byte.unwrap() {
+            b's' => println!("{:?}", supervisor.status().diagnostic),
+            b'r' => {
+                let start = Instant::now();
+                let retirement = supervisor.shutdown();
+                let elapsed = start.elapsed().as_micros();
+                println!(
+                    "{elapsed} {retirement:?} {:?}",
+                    supervisor.status().diagnostic
+                );
+            }
+            b'q' => break,
+            _ => panic!("invalid supervisor fixture command"),
+        }
+    }
+    for mut child in services {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+fn managed_worker(directory: &Path, port: u16) {
+    writeln!(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("managed-attempts"))
+            .unwrap(),
+        "{}",
+        std::process::id()
+    )
+    .unwrap();
+    {
+        // Publish no listener until the write has exceeded the native pipe capacity.
+        let mut stderr = io::stderr().lock();
+        let block = [b'x'; 8192];
+        for _ in 0..256 {
+            stderr.write_all(&block).unwrap();
+        }
+        stderr
+            .write_all(b"\nmanaged fixture stderr drained\n")
+            .unwrap();
+    }
+    worker(
+        &directory.join("managed-child"),
+        Some(&directory.join("managed-descendant")),
+        false,
+        false,
+        port,
+    );
+}
+
 fn main() {
     runtime::run_helper_if_requested();
     let args: Vec<_> = std::env::args_os().collect();
@@ -262,10 +338,21 @@ fn main() {
             } else {
                 args.get(3).map(Path::new)
             };
-            worker(Path::new(&args[2]), grandchild, escape, false);
+            worker(Path::new(&args[2]), grandchild, escape, false, 0);
         }
-        "escape-worker" => worker(Path::new(&args[2]), args.get(3).map(Path::new), true, false),
-        "external-worker" => worker(Path::new(&args[2]), None, false, true),
+        "escape-worker" => worker(
+            Path::new(&args[2]),
+            args.get(3).map(Path::new),
+            true,
+            false,
+            0,
+        ),
+        "external-worker" => worker(Path::new(&args[2]), None, false, true, 0),
+        "managed-supervisor" => managed_supervisor(Path::new(&args[2])),
+        "managed-worker" => managed_worker(
+            Path::new(&args[2]),
+            args[3].to_str().unwrap().parse().unwrap(),
+        ),
         "uncontained-parent" => {
             let directory = Path::new(&args[2]);
             let count: usize = args[3].to_str().unwrap().parse().unwrap();

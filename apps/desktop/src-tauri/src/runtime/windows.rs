@@ -86,6 +86,24 @@ impl RuntimeOwner {
         )
     }
 
+    pub(crate) fn spawn_interruptible<'a>(
+        &self,
+        program: &'a OsStr,
+        args: impl IntoIterator<Item = &'a OsStr>,
+        stdout: RuntimeStdout,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<OwnedChild> {
+        check()?;
+        spawn_in_job(
+            self.job.as_raw_handle() as HANDLE,
+            program,
+            args,
+            stdout,
+            false,
+            Some(check),
+        )
+    }
+
     #[cfg(feature = "runtime-acceptance")]
     #[allow(dead_code)] // Used by the acceptance harness's copy of this module.
     pub fn spawn_duplex<'a>(
@@ -129,15 +147,15 @@ impl RuntimeOwner {
         )
     }
 
-    pub(crate) fn begin_diagnostic_retirement(&self, _child: &mut OwnedChild) -> io::Result<()> {
-        // This job is exclusive to the diagnostic, unlike the shared gameplay job.
+    pub(crate) fn begin_tree_retirement(&self, _child: &mut OwnedChild) -> io::Result<()> {
+        // Only a dedicated job may be retired here: termination affects every member.
         if unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    pub(crate) fn diagnostic_retired(&self, child: &mut OwnedChild) -> io::Result<bool> {
+    pub(crate) fn tree_retired(&self, child: &mut OwnedChild) -> io::Result<bool> {
         let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         // SAFETY: The job handle is live and accounting is writable with the supplied size.
         if unsafe {
@@ -491,8 +509,9 @@ fn spawn_in_job<'a>(
     pipe_stdin: bool,
     check: Option<&dyn Fn() -> io::Result<()>>,
 ) -> io::Result<OwnedChild> {
+    let diagnostic = pipe_stdin && check.is_some();
     let application_name = resolve_executable(program).map_err(|error| {
-        if check.is_some() && error.kind() == io::ErrorKind::NotFound {
+        if diagnostic && error.kind() == io::ErrorKind::NotFound {
             io::Error::new(io::ErrorKind::NotFound, SshUnavailable)
         } else {
             error
@@ -593,7 +612,7 @@ fn spawn_in_job<'a>(
     } == 0
     {
         let error = io::Error::last_os_error();
-        if check.is_some()
+        if diagnostic
             && matches!(
                 error.raw_os_error().map(|code| code as u32),
                 Some(

@@ -396,13 +396,11 @@ lock, and no blocking process work runs under either lock.
 
 ## Native desktop lifetime ownership
 
-One `RuntimeOwner` is initialized before the desktop supervisors. Node and
-gateway keep Tauri's bundled sidecar resolution and argv; Managed SSH uses the
-system OpenSSH client with the foreground/nonpersistent policy above. These
-processes and the one-shot Managed check launch through the native lifetime
-ownership boundary, but the check is not owned by a gameplay supervisor.
-Managed SSH changes still apply on next start; startup/adoption/retry
-decisions are unchanged.
+The node and gateway share the desktop's `RuntimeOwner` and keep their
+bundled sidecar resolution and argv. Each Managed SSH attempt owns a
+separate native process tree; the one-shot Managed check has separate
+ownership. Managed SSH uses the same foreground/nonpersistent OpenSSH
+policy. Changes to Managed SSH settings still apply on next start.
 
 The spawn API accepts executable, argv, and stdout policy rather than silently
 discarding `std::process::Command` settings. Runtime children inherit cwd and
@@ -414,7 +412,7 @@ and bounded native error classification.
 
 ### Windows
 
-The desktop holds the sole non-inheritable handle to an unnamed Job Object
+Each owner holds the sole non-inheritable handle to an unnamed Job Object
 with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. `CreateProcessW` uses
 `PROC_THREAD_ATTRIBUTE_JOB_LIST` to assign membership before the child can run;
 there is no spawn-then-assign or suspended-but-unassigned interval.
@@ -422,9 +420,10 @@ Only the child's standard-input/output/error handles are inherited.
 Normal descendants inherit the job; breakaway is not enabled. External
 services and processes created through independent brokers are not claimed.
 
-Normal exit keeps the existing gateway/node/tunnel shutdown, kill, wait, and
-supervisor joining. Abrupt desktop termination closes the job handle in the
-kernel and kills remaining members without Rust destructors or Tauri callbacks.
+A Managed attempt terminates only its job and checks for zero active
+processes and a signaled direct-child handle before retrying. An adopted
+listener does not enter the job. Abrupt desktop termination closes all its
+job handles in the kernel without Rust destructors or Tauri callbacks.
 An incompatible enclosing job, failed container setup, or failed process
 creation returns an error rather than launching outside ownership.
 Windows 10 or newer is required by the atomic job-list creation attribute.
@@ -461,6 +460,25 @@ Tauri dev/Cargo wrappers and the frontend dev server are not runtime-owned.
 Only explicit native runtime spawns enter containment; WebView processes
 remain platform-owned.
 
+### Managed worker retirement
+
+During startup, readiness, and retry, the worker retains the attempt's
+original handles. It waits for the Unix guardian's checked exit record
+or the Windows job and child evidence, then for SSH stderr draining to
+finish, with a one-second cleanup budget. A failed cleanup stops retries;
+the worker's result retains the original handles.
+
+Stopping the supervisor wakes its waits and fences later work. A native
+spawn already admitted when cancellation arrives can still finish. The
+supervisor confirms retirement only after the worker returns and releases
+the attempt. The four-second outer deadline covers an in-flight loopback
+port watch or interruptible startup plus attempt cleanup. Unconfirmed
+retirement latches even after a late worker exit. The supervisor retains the
+thread or ownership evidence when available; a panicked worker may have
+already unwound its handles, which is not proof of retirement. A retired
+supervisor is not reusable. These ownership changes do not enable live
+settings activation or prove forwarding-port ownership or destination.
+
 ## Failure boundaries
 
 | Failure                                        | Recovery / visible result                                                                |
@@ -479,7 +497,7 @@ remain platform-owned.
 | unrelated process owns `8789`                  | report transport unavailable; spawn, bind, and kill nothing                              |
 | Mudlet helper exits                            | that profile stops producing/consuming until its adapter lifecycle starts a helper again |
 | TinyFugue closes action pipe reader            | idle helper writes nothing, closes its WebSocket, and exits                              |
-| Imp closes                                     | terminate and reap only node, gateway, and SSH children owned by that Imp process        |
+| Imp closes                                     | stop owned node, gateway and SSH trees; report unconfirmed SSH retirement                |
 
 ## Source and checks
 

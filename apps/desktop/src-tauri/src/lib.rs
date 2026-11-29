@@ -157,11 +157,7 @@ pub fn run() {
                     TunnelMode::External => TunnelSupervisor::external(),
                     TunnelMode::Local => TunnelSupervisor::inactive(),
                     TunnelMode::Managed => match config.managed_destination() {
-                        Ok(destination) => TunnelSupervisor::managed(
-                            destination,
-                            SSH_FORWARD_PORT,
-                            Arc::clone(&runtime_owner),
-                        ),
+                        Ok(destination) => TunnelSupervisor::managed(destination, SSH_FORWARD_PORT),
                         Err(error) => {
                             eprintln!("imp: invalid managed tunnel destination: {error}");
                             TunnelSupervisor::inactive()
@@ -232,13 +228,15 @@ pub fn run() {
                         }
                     }
                 }
+                if let Some(supervisor) = app_handle.try_state::<Arc<TunnelSupervisor>>() {
+                    if supervisor.shutdown() == tunnel::Retirement::Unconfirmed {
+                        eprintln!("imp: exiting without confirmation of managed SSH retirement");
+                    }
+                }
                 if let Some(supervisor) = app_handle.try_state::<Arc<GatewaySupervisor>>() {
                     supervisor.shutdown();
                 }
                 if let Some(supervisor) = app_handle.try_state::<Arc<NodeSupervisor>>() {
-                    supervisor.shutdown();
-                }
-                if let Some(supervisor) = app_handle.try_state::<Arc<TunnelSupervisor>>() {
                     supervisor.shutdown();
                 }
             }

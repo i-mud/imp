@@ -246,7 +246,8 @@ process creation. The desktop alone owns its non-inheritable job handle;
 ordinary descendants inherit job membership without breakaway permission.
 Abrupt desktop termination closes that handle in the kernel. A container or
 creation failure is a startup failure, never permission to run an uncontained
-child. Normal supervisor shutdown still terminates and reaps individual children.
+child. The node and gateway share an owner; the Managed gameplay attempt
+and the diagnostic use separate Jobs, each with its own retirement proof.
 
 The Unix guardian/private-process-group mechanism and its narrower guarantees
 are described in

@@ -110,7 +110,11 @@ jobs:
       - run: uv sync --locked --project services/relay --managed-python
       - run: python scripts/test-managed-check-evidence.py
       - run: python scripts/build-desktop-node.py
-      - run: cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features runtime-acceptance --bin runtime-ownership-harness
+      - name: Exercise Managed gameplay tree retirement
+        run: >-
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+          --features runtime-acceptance --test runtime_ownership
+          managed_supervisor_retires_owned_tree -- --exact
       - run: python scripts/test-managed-check.py container apps/desktop/src-tauri/target/debug/runtime-ownership-harness
         timeout-minutes: 10
 
