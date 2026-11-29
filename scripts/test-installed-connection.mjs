@@ -1734,6 +1734,10 @@ const phases = {
     await dialogShows(SAVED);
     await dialogLacks(PENDING);
     ok(configIs(seeded), 'An unchanged save altered settings');
+    ok(
+      network.created.length === running && adopted.every((id) => !network.closed.has(id)),
+      'An equivalent Managed save interrupted the adopted consumer',
+    );
     const before = rawConfig();
     await typeInto(SSH, alternate);
     await click(`${DIALOG} button[type="submit"]`, 'Save and connect');
@@ -1742,14 +1746,16 @@ const phases = {
     await dialogLacks(PENDING);
     ok(bytesAre(before), 'An occupied port changed the saved alias');
     ok((await pageId()) === page, 'A refused Managed save replaced the page');
+    await waitFor(() => adopted.every((id) => network.closed.has(id)), 'the suspended consumer to close');
+    const resumed = await liveSocketsTo(FORWARD_STATE);
     ok(
-      network.created.length === running && adopted.every((id) => !network.closed.has(id)),
-      'A refused Managed save replaced the adopted consumer',
+      resumed.length === 1 && !adopted.includes(resumed[0]) && onlySocketsTo(FORWARD_STATE, running),
+      'A refused Managed save did not resume only the adopted route',
     );
     // Switching away from an adopted forward retires Imp's consumer, not the independent relay.
     await choose('client-location', 'local');
     const start = await saveAndConnect();
-    await waitFor(() => adopted.every((id) => network.closed.has(id)), 'the adopted consumer to close');
+    await waitFor(() => resumed.every((id) => network.closed.has(id)), 'the adopted consumer to close');
     await waitFor(() => socketsTo(LOCAL_STATE, start).length > 0, 'the Local consumer');
     ok(configIs({ mode: 'local' }), 'Leaving the adopted connection did not save Local');
   },
@@ -1789,9 +1795,14 @@ const phases = {
     await dialogLacks(PENDING);
     ok(bytesAre(before), 'A port conflict changed the saved Local route');
     ok((await pageId()) === page, 'A refused Managed save replaced the page');
+    await waitFor(
+      () => running.every((id) => network.closed.has(id)),
+      'the suspended Local consumer to close',
+    );
+    const resumed = await liveSocketsTo(LOCAL_STATE);
     ok(
-      running.every((id) => !network.closed.has(id)) && socketsTo(LOCAL_STATE, saving).length === 0,
-      'A refused Managed save paused the running consumer',
+      resumed.length === 1 && !running.includes(resumed[0]) && onlySocketsTo(LOCAL_STATE, saving),
+      'A refused Managed save did not resume only the Local route',
     );
     await closeManager('footer', MANAGER_TRIGGER);
   },
