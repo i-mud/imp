@@ -65,8 +65,7 @@ async fn connection_settings(
 }
 
 /// Saves one update and, with `connect`, applies it live when no owned SSH
-/// process would change. Lock order: the store, then admission state, then
-/// tunnel status; the reservation is a token, not a held lock.
+/// process would change.
 #[tauri::command]
 async fn save_connection_settings(
     store: tauri::State<'_, Arc<ConnectionConfigStore>>,
@@ -76,25 +75,13 @@ async fn save_connection_settings(
     connect: bool,
     update: ConnectionSettingsUpdate,
 ) -> Result<SaveOutcome, String> {
-    let reservation = match check.inner().reserve_save() {
-        Ok(reservation) => reservation,
-        Err(error) => {
-            return Ok(SaveOutcome::Refused {
-                error: error.into(),
-            })
-        }
-    };
     let store = Arc::clone(store.inner());
+    let check = Arc::clone(check.inner());
     let tunnel = Arc::clone(tunnel.inner());
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .apply(generation, update, connect, |config| {
-                // Exit already waits for this save; it must not also gain a route.
-                if reservation.closing() {
-                    return false;
-                }
+            .apply(&check, generation, update, connect, |config| {
                 tunnel.select_unowned(config.mode == TunnelMode::Direct);
-                true
             })
             .unwrap_or_else(|error| SaveOutcome::Refused { error })
     })

@@ -6,9 +6,11 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::managed_check::ManagedCheck;
 use crate::tunnel_config::{
     load, ConnectionConfigStore, ConnectionSettingsUpdate, LoadedConfig, RuntimeConnectionMode,
     SaveOutcome, TunnelMode,
@@ -49,18 +51,31 @@ fn switch(path: &Path, endpoint: &str) {
         "unexpected starting route",
     );
     let store = ConnectionConfigStore::new(path.to_path_buf(), running);
+    let check_state = Arc::new(ManagedCheck::default());
     let before = store.boot();
     check(before.is_ok(), "first page boot");
     let before = before.unwrap_or_else(|_| unreachable!());
 
-    let outcome = store.apply(before.generation, update.clone(), true, |_| true);
+    let outcome = store.apply(
+        &check_state,
+        before.generation,
+        update.clone(),
+        true,
+        |_| {},
+    );
     check(
         matches!(outcome, Ok(SaveOutcome::Activated { .. })),
         "the replacement route was not activated",
     );
     check(
         matches!(
-            store.apply(before.generation, update.clone(), true, |_| true),
+            store.apply(
+                &check_state,
+                before.generation,
+                update.clone(),
+                true,
+                |_| {}
+            ),
             Ok(SaveOutcome::Stale)
         ),
         "the retired page could change settings",
@@ -85,9 +100,9 @@ fn switch(path: &Path, endpoint: &str) {
     );
     check(
         matches!(
-            store.apply(after.generation, update, true, |_| panic!(
-                "equivalent route activated"
-            )),
+            store.apply(&check_state, after.generation, update, true, |_| {
+                panic!("equivalent route activated")
+            }),
             Ok(SaveOutcome::Unchanged { .. })
         ),
         "an equivalent save was not unchanged",

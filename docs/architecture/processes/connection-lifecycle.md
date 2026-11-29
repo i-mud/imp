@@ -154,8 +154,9 @@ route before making the new one:
    open, frame or close from it. Action sockets need no step: the refusal
    guarantees every earlier invocation settled, and a settled invocation never
    sends from a late open.
-3. One native transaction admits the save, validates and persists the exact
-   update, and, with `connect`, makes that same configuration the running route.
+3. One native transaction takes the store lock, checks the page generation
+   before save admission, then validates and persists the exact update.
+   With `connect`, native code may apply that same configuration live.
 4. `activated`, `stale` or a missing reply: reload the page, never resume. The
    new page boots through `main.ts` → `createRuntimeClients()` → `App` →
    `HudStore` with an empty model, so the old character, context, `seq`
@@ -187,15 +188,23 @@ activation or reload.
 
 A changed Direct token is a different route even when the endpoint and the
 redacted summaries match. An unreachable replacement stays selected and
-reconnects; nothing falls back. Unavailable settings refuse every save until
-the file is restored or moved aside and Imp restarts. A native retirement
-fault, an active or retiring Managed check, a pending action, or an exit that
-has already begun refuses before anything is written; an exit that begins
-during the save lets it finish without activating it. A superseded page's
-request is reported stale and writes nothing, and that page reloads. An adopted
-or foreign `8789` listener, and any owned Managed supervisor, stay untouched
-because every Managed transition is restart-only. Imp never stops a player's
-own External tunnel.
+reconnects; nothing falls back. A superseded page is `stale` even when save
+admission is blocked. For a current page, a native retirement fault, an active
+or retiring Managed check, or shutdown already begun refuses admission. These
+outcomes write nothing, as do a pending action or unavailable settings.
+
+For an admitted live save, the activation decision is the read of the
+shutdown deadline under the admission mutex, after persistence and while
+the store remains locked. Shutdown wins if it has already set that deadline:
+the save stands but the running route does not change. Otherwise activation
+has won and may update the inert tunnel diagnostic and commit the route
+without the admission mutex. Shutdown waits for the reservation to be
+released through the existing bounded wait, not indefinitely for activation
+or disk I/O. No new gameplay process is created.
+
+An adopted or foreign `8789` listener, and any owned Managed supervisor,
+stay untouched because every Managed transition is restart-only. Imp never
+stops a player's own External tunnel.
 
 ## One-shot Managed SSH diagnostic
 

@@ -250,9 +250,11 @@ impl ManagedCheck {
 pub(crate) struct SaveReservation(Arc<ManagedCheck>);
 
 impl SaveReservation {
-    /// Whether application exit began after this save was admitted.
-    pub(crate) fn closing(&self) -> bool {
-        self.0.state.lock().shutdown_deadline.is_some()
+    /// Decides activation under the same lock that sets the shutdown deadline.
+    /// A win may commit without this lock; shutdown waits on the reservation
+    /// up to its existing deadline, not on the running-route assignment.
+    pub(crate) fn allows_activation(&self) -> bool {
+        self.0.state.lock().shutdown_deadline.is_none()
     }
 }
 
@@ -664,9 +666,9 @@ mod tests {
     fn an_admitted_save_learns_that_exit_began() {
         let check = Arc::new(ManagedCheck::default());
         let saving = check.reserve_save().unwrap();
-        assert!(!saving.closing());
+        assert!(saving.allows_activation());
         assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
-        assert!(saving.closing());
+        assert!(!saving.allows_activation());
         assert!(check.reserve_save().is_err());
         drop(saving);
         assert_eq!(check.shutdown(), ShutdownOutcome::Retired);

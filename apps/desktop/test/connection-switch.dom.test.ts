@@ -337,6 +337,7 @@ it.each(['lost reply', 'stale page', 'failed reload'] as const)(
     await saveExternalFromDirect();
     await vi.waitFor(() => expect(native.reload).toHaveBeenCalledOnce());
     await settle();
+    expect(state.close).toHaveBeenCalledOnce();
     expect(sockets).toEqual([state]);
     expect(submitButton()?.disabled).toBe(true);
     expect(alertText()).toBe(
@@ -344,6 +345,32 @@ it.each(['lost reply', 'stale page', 'failed reload'] as const)(
     );
   },
 );
+
+it('retires the old consumer on stale even when the request could only save for restart', async () => {
+  serve(
+    { mode: 'local', stateUrl: 'ws://127.0.0.1:8789/state', authenticationToken: null },
+    EXTERNAL,
+    () => ({ outcome: 'stale' }),
+  );
+  await boot();
+  const state = sockets[0]!;
+  connectState(state, 'External');
+  await openManager();
+  await click('input[name="remote-method"][value="managed"]');
+  await click('button[name="ssh-representation"]');
+  await input('ssh-target', 'avatar');
+  await click('.connection-dialog button[type="submit"]');
+  await vi.waitFor(() => expect(native.reload).toHaveBeenCalledOnce());
+
+  expect(saves()).toEqual([
+    [
+      'save_connection_settings',
+      { generation: 5, connect: false, update: { mode: 'managed', sshTarget: 'avatar' } },
+    ],
+  ]);
+  expect(state.close).toHaveBeenCalledOnce();
+  expect(sockets).toEqual([state]);
+});
 
 it('keeps consumers running for saves that cannot switch the route live', async () => {
   let outcome: SaveOutcome = {
