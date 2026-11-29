@@ -15,6 +15,14 @@
     store = activeStore;
     return () => activeStore.detach();
   });
+
+  // A route change retires this consumer first; a definitive refusal restarts it on the same route.
+  const consumer = {
+    suspend: () => store?.detach(),
+    resume: () => {
+      if (store && source) store.attach(source);
+    },
+  };
 </script>
 
 {#if setupState}
@@ -24,6 +32,7 @@
   <Hud
     model={activeStore.model}
     {actionSink}
+    {consumer}
     subscribeText={(listener) => activeStore.subscribeText(listener)}
   />
 {/if}

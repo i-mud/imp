@@ -39,8 +39,18 @@ A fresh installation opens **Connection** with no choice selected: choose
 where your MUD client runs and follow the matching route below. If a
 connection is already saved, the dialog opens on that route (including
 **Advanced** for External), so you only change it if you want a different
-one. Select **Save**, choose **Quit Imp** in the tray, then reopen Imp to
-apply a change. Closing the dialog does not save or restart Imp.
+one. Closing the dialog does not save anything.
+
+Published installers up to v0.9.0 apply a change only after a restart: select
+**Save**, choose **Quit Imp** in the tray, then reopen Imp.
+
+Source builds after v0.9.0 apply Local, External SSH and Direct WSS changes
+when you select **Save and connect**: the HUD reloads onto the new connection
+in the same Imp session, and its status shows whether that connection works.
+Imp refuses the change while an action is still being sent; wait for its
+result, then save again. Server login (Managed SSH) changes, including
+changes away from a running server login, are saved but still apply only
+after you quit and reopen Imp.
 
 **In use** shows which connection is active in this Imp session, not whether
 the connection is healthy. **Saved for next launch** appears only when

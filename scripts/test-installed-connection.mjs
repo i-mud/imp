@@ -54,6 +54,31 @@ await new Promise((resolve, reject) => {
   socket.addEventListener('error', reject, { once: true });
 });
 
+// WebView socket traffic of this page and of every page that replaces it. Frames can carry
+// credentials, so they are only ever compared, never printed.
+const network = { created: [], opened: new Set(), closed: new Set() };
+socket.addEventListener('message', ({ data }) => {
+  const { method, params } = JSON.parse(data);
+  if (method === 'Network.webSocketCreated') network.created.push({ id: params.requestId, url: params.url });
+  else if (
+    method === 'Network.webSocketFrameReceived' ||
+    (method === 'Network.webSocketHandshakeResponseReceived' && params.response?.status === 101)
+  ) {
+    network.opened.add(params.requestId);
+  } else if (method === 'Network.webSocketClosed') network.closed.add(params.requestId);
+});
+const socketsTo = (url, from = 0) => network.created.slice(from).filter((created) => created.url === url);
+const onlySocketsTo = (prefix, from) =>
+  network.created.slice(from).every(({ url }) => url.startsWith(prefix));
+// Connected consumers only: attempts made before an endpoint listened have already closed.
+const liveSocketsTo = (url) =>
+  waitFor(() => {
+    const live = socketsTo(url)
+      .map(({ id }) => id)
+      .filter((id) => network.opened.has(id) && !network.closed.has(id));
+    return live.length > 0 && live;
+  }, `a connected consumer of ${url}`);
+
 let sequence = 0;
 function cdp(method, params) {
   const id = ++sequence;
@@ -151,10 +176,12 @@ const MANUAL = `${DIALOG} button[name="direct-manual-entry"]`;
 const MANAGE = 'button[aria-label="Manage connection"]';
 const MANAGER_TRIGGER = '[data-connection-manager-trigger]';
 const SETUP_TRIGGER = '[data-connection-setup-trigger]';
-const SAVED = 'Connection settings saved.';
-const SAVED_PENDING = 'Saved. Restart Imp to use this connection.';
+const SAVED = 'Saved. Imp is already using this connection.';
+const SAVED_PENDING = 'Saved, but not in use yet. Restart Imp to use this connection.';
 const PENDING = 'Saved for next launch';
 const DEFERRED_HINT = 'Open Settings → Connection → Manage to set up a connection.';
+const LOCAL_STATE = 'ws://127.0.0.1:8787/state';
+const FORWARD_STATE = 'ws://127.0.0.1:8789/state';
 const DESTINATION = { host: '127.0.0.1', username: 'imp-fixture', port: Number(fixturePort) };
 const DESTINATION_LABEL = `${DESTINATION.username}@${DESTINATION.host}:${DESTINATION.port}`;
 // Fixture-only synthetic credentials; each ends in a character the pairing-token format accepts.
@@ -204,9 +231,47 @@ async function save() {
     const timer = setTimeout(() => { form.removeEventListener('submit', done, true); resolve(false); }, 12000);
     form.addEventListener('submit', done, {capture: true, once: true});
   })`);
-  await click(`${DIALOG} button[type="submit"]`, 'Save');
+  await click(`${DIALOG} button[type="submit"]`);
   ok(await submitted, 'Save did not receive a form submission');
 }
+
+// Waits for the page replacement an action causes, whether the test or Imp itself reloads the page.
+async function expectReload(action) {
+  await cdp('Page.enable');
+  const loaded = new Promise((resolve) => {
+    function onLoad({ data }) {
+      if (JSON.parse(data).method !== 'Page.loadEventFired') return;
+      socket.removeEventListener('message', onLoad);
+      resolve();
+    }
+    socket.addEventListener('message', onLoad);
+  });
+  await action();
+  await loaded;
+}
+
+// Save and connect retires the running consumer while it handles the click, before Imp replaces the
+// page through its startup path. Returns the socket index where the replacement page begins: any
+// later socket of the old page would mean its consumer survived retirement.
+async function saveAndConnect(label = 'Save and connect') {
+  let start;
+  await expectReload(async () => {
+    const clicked = evaluate(`new Promise(resolve => {
+      const done = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => { document.removeEventListener('click', done, true); resolve(false); }, 12000);
+      document.addEventListener('click', done, {capture: true, once: true});
+    })`);
+    await click(`${DIALOG} button`, label);
+    ok(await clicked, `${label} did not receive a click`);
+    start = network.created.length;
+  });
+  await waitFor(() => visible('button[aria-label="Settings"]'), 'the replacement HUD');
+  ok(!(await visible(DIALOG)), 'The replacement page reopened the connection manager');
+  return start;
+}
+
+// Distinguishes the current page from a replacement without touching the page.
+const pageId = () => evaluate('performance.timeOrigin');
 const cancel = () => click(`${DIALOG} button`, 'Cancel');
 
 const rawConfig = () => readFileSync(tunnelConfig, 'utf8');
@@ -442,19 +507,7 @@ async function hudShows(name, hp) {
   );
 }
 
-async function reloadPage() {
-  await cdp('Page.enable');
-  const loaded = new Promise((resolve) => {
-    function onLoad({ data }) {
-      if (JSON.parse(data).method !== 'Page.loadEventFired') return;
-      socket.removeEventListener('message', onLoad);
-      resolve();
-    }
-    socket.addEventListener('message', onLoad);
-  });
-  await cdp('Page.reload');
-  await loaded;
-}
+const reloadPage = () => expectReload(() => cdp('Page.reload'));
 
 async function closeBrowser() {
   // The exact nonce page has already been verified; close only its disposable browser.
@@ -693,13 +746,15 @@ async function installedManagedDiagnostic() {
   }
   const before = readFileSync(tunnelConfig);
   const expectedRunning = config().sshTarget;
+  // A page reload legitimately replaces the HUD consumer once; checks never do.
+  let pages = 1;
   const assertUnchanged = async () => {
     await summaryShows('In use', 'Server login', expectedRunning);
     await dialogLacks(PENDING);
     await dialogLacks(diagnosticName);
     ok(readFileSync(tunnelConfig).equals(before), 'The diagnostic changed saved connection bytes');
     ok(
-      count('A OPEN /state') === 1 && count('A CLOSED /state') === 0,
+      count('A OPEN /state') === pages && count('A CLOSED /state') === pages - 1,
       'The diagnostic replaced the active consumer',
     );
   };
@@ -781,8 +836,30 @@ async function installedManagedDiagnostic() {
   await assertUnchanged();
   await focusIs(CHECK, 'Check connection after cancel');
 
+  // A held check outlives a manual reload: the new page restores native admission, so checks and
+  // saves stay blocked until that exact check retires.
+  await command('hold');
+  await startCheck();
+  await checkShows(CHECK_COPY.progress);
+  await traffic('B OPEN /state', 4);
+  const reloadedRetired = await observeSsh(4);
+  await reloadPage();
+  await openManager();
+  await checkShows('Finishing previous check…');
+  ok(await saveDisabled(), 'A reloaded page could save while an earlier check was retiring');
+  ok(!(await checkReady()), 'A reloaded page could start a check while an earlier check was retiring');
+  await command('release');
+  await reloadedRetired();
+  await traffic('B CLOSED /state', 4);
+  await waitFor(checkReady, 'the reloaded page to admit checks after the earlier check retired');
+  ok(!(await saveDisabled()), 'The reloaded page kept saving blocked after the check retired');
+  pages = 2;
+  await traffic('A CLOSED /state', 1);
+  await traffic('A OPEN /state', 2);
+  await assertUnchanged();
+
   await fontMetrics(16);
-  await typeInto(SSH_PORT, fixturePort);
+  await structured(host, username, fixturePort);
   await startCheck();
   await checkShows(CHECK_COPY.unreachable);
   await assertUnchanged();
@@ -804,10 +881,10 @@ async function installedManagedDiagnostic() {
   await click('button[aria-label="Close actions"]');
   ok(readFileSync(tunnelConfig).equals(before), 'The diagnostic changed saved connection bytes');
   ok(
-    count('A OPEN /state') === 1 &&
-      count('A CLOSED /state') === 0 &&
-      count('B OPEN /state') === 3 &&
-      count('B CLOSED /state') === 3,
+    count('A OPEN /state') === pages &&
+      count('A CLOSED /state') === pages - 1 &&
+      count('B OPEN /state') === 4 &&
+      count('B CLOSED /state') === 4,
     'The diagnostic replaced the active consumer or left a temporary consumer open',
   );
   ok(
@@ -1044,9 +1121,20 @@ async function codeNew() {
     await assertNoSecrets(secrets, true);
     ok(await storedIs(before), 'A failed save changed settings');
   }
-  await save();
-  await savedShows();
-  await dialogShows(PENDING);
+  if (browser) {
+    // The controlled browser runs a Managed route, so the code is saved for restart.
+    await save();
+    await savedShows();
+    await dialogShows(PENDING);
+  } else {
+    // From Local, the code connects at once; its offline endpoint stays selected without fallback.
+    const start = await saveAndConnect();
+    await waitFor(() => socketsTo(ENDPOINT_A, start).length > 0, 'the Direct consumer');
+    ok(onlySocketsTo(ENDPOINT_A, start), 'The Direct page contacted another endpoint');
+    await openManager();
+    await summaryShows('In use', 'Remote Imp credentials', ENDPOINT_A);
+    await dialogLacks(PENDING);
+  }
   ok(
     await storedIs({ mode: 'direct', remoteUrl: ENDPOINT_A, pairingToken: TOKEN_A }),
     'The connection code was not saved',
@@ -1085,9 +1173,18 @@ async function codeSaved() {
   await pasteCode(CODE_B);
   await previewIs(ENDPOINT_B);
   await assertNoSecrets(secrets, true);
-  await save();
-  await dialogShows(PENDING);
-  await dialogShows(ENDPOINT_B);
+  if (browser) {
+    await save();
+    await dialogShows(PENDING);
+    await dialogShows(ENDPOINT_B);
+  } else {
+    const start = await saveAndConnect();
+    await waitFor(() => socketsTo(ENDPOINT_B, start).length > 0, 'the replacement Direct consumer');
+    ok(onlySocketsTo(ENDPOINT_B, start), 'The replacement code fell back to the previous endpoint');
+    await openManager();
+    await summaryShows('In use', 'Remote Imp credentials', ENDPOINT_B);
+    await dialogLacks(PENDING);
+  }
   ok(
     await storedIs({ mode: 'direct', remoteUrl: ENDPOINT_B, pairingToken: TOKEN_B }),
     'The replacement code was not saved',
@@ -1106,12 +1203,215 @@ async function codeSaved() {
     'Cancelling removal changed settings',
   );
   await save();
-  await click(`${DIALOG} button`, 'Remove credentials and save');
-  await savedShows();
+  if (browser) {
+    await click(`${DIALOG} button`, 'Remove credentials and save');
+    await savedShows();
+  } else {
+    const start = await saveAndConnect('Remove credentials and save');
+    await waitFor(() => socketsTo(LOCAL_STATE, start).length > 0, 'the Local consumer');
+    ok(onlySocketsTo(LOCAL_STATE, start), 'Local contacted a removed Direct endpoint');
+    await openManager();
+    await summaryShows('In use', 'This computer');
+  }
   ok(await storedIs({ mode: 'local' }), 'Credentials were not removed');
   await assertNoSecrets(secrets);
   await closeManager('footer', MANAGER_TRIGGER);
 }
+
+// Synthetic MUD-client stand-ins on loopback relays for the live-switch phase. Both routes publish
+// the same context, so only the route itself can keep their state and actions apart.
+const SWITCH_CONTEXT = { session: 'installed_switch', foreground: 1, connection: 1 };
+const LOCAL_ACTION = 'ws://127.0.0.1:8787/action';
+const within = (promise, description) =>
+  Promise.race([
+    promise,
+    delay(12_000, undefined, { ref: false }).then(() => {
+      throw new Error(`Timed out waiting for ${description}`);
+    }),
+  ]);
+
+class RelayPeer {
+  constructor(socket) {
+    this.socket = socket;
+    this.queue = [];
+    this.waiters = [];
+    socket.addEventListener('message', ({ data }) => {
+      const frame = JSON.parse(String(data));
+      const waiter = this.waiters.shift();
+      if (waiter) waiter(frame);
+      else this.queue.push(frame);
+    });
+  }
+
+  // The desktop starts its node asynchronously, so a refused connection is retried until it listens.
+  static open(url) {
+    return waitFor(
+      () =>
+        new Promise((resolve) => {
+          const socket = new WebSocket(url);
+          socket.addEventListener('open', () => resolve(new RelayPeer(socket)), { once: true });
+          socket.addEventListener('error', () => resolve(null), { once: true });
+        }),
+      'a synthetic relay connection',
+    );
+  }
+
+  send(frame) {
+    this.socket.send(JSON.stringify(frame));
+  }
+
+  next(description) {
+    if (this.queue.length) return Promise.resolve(this.queue.shift());
+    return within(new Promise((resolve) => this.waiters.push(resolve)), description);
+  }
+
+  close() {
+    this.socket.close();
+  }
+}
+
+async function syntheticRoute(port, name, hp) {
+  const relay = `ws://127.0.0.1:${port}`;
+  const producer = await RelayPeer.open(`${relay}/ingest`);
+  const peers = [producer];
+  const state = { character: { name, hp: { current: hp, max: 100 }, mana: null, moves: null }, target: null };
+  producer.send({
+    type: 'select',
+    protocol: 2,
+    context: SWITCH_CONTEXT,
+    state: { character: null, target: null },
+  });
+  // Identical observations keep the feed fresh without changing the published state.
+  const publish = () => producer.send({ type: 'publish', protocol: 2, context: SWITCH_CONTEXT, state });
+  publish();
+  return {
+    name,
+    hp,
+    publish,
+    // One registered consumer serves exactly one dispatch.
+    async consumer() {
+      const peer = await RelayPeer.open(`${relay}/action-consumer`);
+      peers.push(peer);
+      peer.send({ type: 'consumer', protocol: 2, context: SWITCH_CONTEXT });
+      ok(
+        (await peer.next('consumer registration')).type === 'consumer-ready',
+        'A synthetic consumer was refused',
+      );
+      return {
+        async dispatch() {
+          const frame = await peer.next(`an action on ${name}`);
+          ok(
+            frame.type === 'dispatch' &&
+              frame.command === 'look' &&
+              isDeepStrictEqual(frame.context, SWITCH_CONTEXT),
+            'An unexpected action reached a synthetic route',
+          );
+          return frame;
+        },
+        answer: ({ id }) => peer.send({ type: 'consumer-result', protocol: 2, id, status: 'forwarded' }),
+        idle: () => peer.queue.length === 0,
+      };
+    },
+    close() {
+      for (const peer of peers) peer.close();
+    },
+  };
+}
+
+const actionFeedback = () =>
+  evaluate(`document.querySelector('.action-feedback-region')?.textContent.trim()`);
+// Fixed HUD action copy, so a failure can report what the page did without printing it.
+const ACTION_COPY = {
+  pending: 'Forwarding',
+  forwarded: 'Forwarded to the game client',
+  'no-context': 'No current MUD game context',
+  'context-changed': 'Action was not forwarded because the game context changed',
+  'no-consumer': 'Action was not forwarded because the game client action helper',
+  rejected: 'Action was not forwarded',
+  'timed-out': 'Delivery uncertain. Imp did not retry. Detail: Relay action timed out',
+  uncertain: 'Delivery uncertain',
+};
+
+// The control's own handler runs in the page: a pointer press computed before the native window
+// finishes resizing after a panel closes can land beside a footer action.
+const invokeSaved = (label) =>
+  waitFor(
+    () =>
+      evaluate(`(() => {
+        const button = [...document.querySelectorAll(${J(`button[aria-label=${J(label)}]`)})].find(
+          (candidate) => candidate.getClientRects().length && !candidate.disabled);
+        button?.click();
+        return !!button;
+      })()`),
+    `the saved ${label} action`,
+  );
+
+async function defineAction(label, command) {
+  await click('button[aria-label="Manage actions"]');
+  await typeInto('.action-dialog input[type="text"]', label);
+  await typeInto('.action-dialog textarea', command);
+  await click('.action-dialog button[type="submit"]', 'Save');
+  await waitFor(
+    () => evaluate(`document.querySelector('.action-dialog .saved-list')?.innerText.includes(${J(label)})`),
+    'the saved action',
+  );
+  await click('button[aria-label="Close action manager"]');
+  await waitFor(() => visible(`button[aria-label=${J(label)}]`), 'the saved action control');
+}
+
+async function defineAlert(label) {
+  await click('button[aria-label="Alerts"]');
+  await click('button[aria-label="Manage alerts"]');
+  await typeInto('.alert-dialog input[type="text"]', label);
+  await click('.alert-dialog button[type="submit"]', 'Add alert');
+  await waitFor(
+    () => evaluate(`document.querySelector('.alert-dialog')?.innerText.includes(${J(label)})`),
+    'the saved alert',
+  );
+  await click('button[aria-label="Close alert manager"]');
+  await click('button[aria-label="Close alerts"]');
+}
+
+// Route-independent preferences survive the page replacement that a live switch performs.
+async function assertPreferences(action, alert) {
+  ok(
+    (await evaluate('document.documentElement.dataset.theme')) === 'dark',
+    'The theme changed with the route',
+  );
+  await openSettings();
+  ok(
+    (await checked('display-mode')) === 'expanded' && (await checked('theme')) === 'dark',
+    'Display preferences changed with the route',
+  );
+  await closeSettings();
+  ok(await visible(`button[aria-label=${J(action)}]`), 'The saved action changed with the route');
+  await click('button[aria-label="Alerts"]');
+  await visibleText(alert);
+  await click('button[aria-label="Close alerts"]');
+}
+
+// One in-page sequence of real controls keeps the request inside the action's production timeout.
+const requestSwitchDuringAction = () =>
+  evaluate(`(async () => {
+    const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    async function find(selector) {
+      for (let attempt = 0; attempt < 600; attempt++) {
+        const control = [...document.querySelectorAll(selector)].find((candidate) => !candidate.disabled);
+        if (control) return control;
+        await frame();
+      }
+      throw new Error('missing control');
+    }
+    (await find('button[aria-label="Look"]')).click();
+    (await find('button[aria-label="Settings"]')).click();
+    (await find(${J(MANAGE)})).click();
+    (await find(${J(`${DIALOG} input[name="client-location"][value="remote"]`)})).click();
+    const advanced = await find(${J(`${DIALOG} details`)});
+    if (!advanced.open) advanced.querySelector('summary').click();
+    (await find(${J(`${DIALOG} input[name="remote-method"][value="external"]`)})).click();
+    (await find(${J(`${DIALOG} button[type="submit"]`)})).click();
+    return (await find(${J(`${DIALOG} [role="alert"]`)})).textContent.trim();
+  })()`);
 
 const phases = {
   async first() {
@@ -1196,16 +1496,19 @@ const phases = {
     await choose('client-location', 'local');
     await noFields(); // Local needs no endpoint or credential.
     ok(!(await saveDisabled()), 'Local could not be saved');
-    await save();
-    await dialogShows(PENDING);
-    await dialogShows(SAVED_PENDING);
-    await dialogShows('No connection configured'); // Nothing is running yet.
+    ok(network.created.length === 0, 'An unconfigured desktop attempted a consumer or action connection');
+    // First setup connects in this desktop process: the replacement page consumes the desktop node.
+    const before = await saveAndConnect();
     ok(configIs({ mode: 'local' }), 'Local was not saved');
-    await assertNoSecrets();
-    await closeManager('escape', MANAGER_TRIGGER);
+    await waitFor(() => socketsTo(LOCAL_STATE, before).length > 0, 'the Local consumer');
+    ok(onlySocketsTo(LOCAL_STATE, before), 'First setup contacted another endpoint');
+    ok(!(await visible(SETUP_TRIGGER)), 'The connected desktop still offered first-use setup');
     await openManager();
-    await dialogShows(PENDING); // The pending save survives reopening.
-    ok((await checked('client-location')) === 'local', 'Saved Local was not shown');
+    await summaryShows('In use', 'This computer');
+    await dialogLacks(PENDING);
+    ok((await checked('client-location')) === 'local', 'Running Local was not selected');
+    await assertNoSecrets();
+    await screenshot('installed-first-setup-connected.png');
     await closeManager('footer', MANAGER_TRIGGER);
   },
 
@@ -1218,22 +1521,26 @@ const phases = {
       await noFields();
     });
     await openManager();
-    await save(); // Unchanged.
+    const page = await pageId();
+    const running = network.created.length;
+    await save(); // Unchanged: nothing pauses or reloads.
     await dialogShows(SAVED);
     await dialogLacks(PENDING);
     ok(configIs({ mode: 'local' }), 'An unchanged save altered settings');
-    await chooseExternal(); // Mode change.
-    await save();
-    await waitFor(async () => {
-      ok(
-        !(await visible(`${DIALOG} .error`)),
-        'Native save returned an error on the Local to External change',
-      );
-      return config().mode === 'external';
-    }, 'the persisted mode to change from Local to External');
-    await dialogShows(PENDING);
-    await dialogShows('Own SSH tunnel');
+    ok(
+      (await pageId()) === page && network.created.length === running,
+      'An unchanged save replaced the consumer',
+    );
+    await chooseExternal(); // Mode change, applied live.
+    const local = socketsTo(LOCAL_STATE).map(({ id }) => id);
+    const before = await saveAndConnect();
     ok(config().mode === 'external', 'External was not saved');
+    await waitFor(() => socketsTo(FORWARD_STATE, before).length > 0, 'the External consumer');
+    await waitFor(() => local.every((id) => network.closed.has(id)), 'the Local consumer to close');
+    ok(onlySocketsTo(FORWARD_STATE, before), 'The External page contacted the Local endpoint');
+    await openManager();
+    await summaryShows('In use', 'Own SSH tunnel');
+    await dialogLacks(PENDING);
     await closeManager('escape', MANAGER_TRIGGER);
   },
 
@@ -1253,16 +1560,22 @@ const phases = {
     });
     await openManager();
     await screenshot('managed-ssh-alias.png');
+    const page = await pageId();
+    const running = network.created.length;
     await save(); // Unchanged.
     await dialogShows(SAVED);
     await dialogLacks(PENDING);
     ok(configIs(seeded), 'An unchanged save altered settings');
-    await typeInto(SSH, alternate); // Target change; the running target stays visible.
+    await typeInto(SSH, alternate); // Target change: saved for restart; the running target stays visible.
     await save();
+    await dialogShows(SAVED_PENDING);
     await dialogShows(PENDING);
     await dialogShows(alternate);
     await dialogShows(seeded.sshTarget);
     ok(configIs({ mode: 'managed', sshTarget: alternate }), 'The target was not saved');
+    // Managed changes never replace the page or retarget the running forward's consumer.
+    ok((await pageId()) === page, 'A Managed save replaced the page');
+    ok(onlySocketsTo(FORWARD_STATE, running), 'A Managed save retargeted the running consumer');
     await closeManager('footer', MANAGER_TRIGGER);
   },
 
@@ -1292,12 +1605,21 @@ const phases = {
     await assertInvalid('Enter a port from 1 to 65535.', SSH_PORT);
     ok(bytesAre(before), 'Rejected server login settings changed the file');
     await typeInto(SSH_PORT, String(DESTINATION.port));
+    const page = await pageId();
+    const running = await liveSocketsTo(LOCAL_STATE);
+    const saving = network.created.length;
     await save();
     await dialogShows(SAVED_PENDING);
     await summaryShows('In use', 'This computer');
     await summaryShows(PENDING, 'Server login', DESTINATION_LABEL);
     ok(configIs({ mode: 'managed', sshDestination: DESTINATION }), 'Server login was not saved');
     ok(!Object.hasOwn(config(), 'sshTarget'), 'Server login was saved with a legacy SSH target');
+    // A server login waits for restart: the Local consumer keeps running on the same page.
+    ok((await pageId()) === page, 'A restart-only save replaced the page');
+    ok(
+      running.every((id) => !network.closed.has(id)) && socketsTo(LOCAL_STATE, saving).length === 0,
+      'A restart-only save paused the running consumer',
+    );
     await closeManager('footer', MANAGER_TRIGGER);
   },
 
@@ -1358,36 +1680,43 @@ const phases = {
       ok(configIs(seeded), 'Cancelling removal changed settings');
     });
     await openManager();
-    await save(); // Blank token on the same endpoint keeps the credential.
+    const page = await pageId();
+    await save(); // Blank token on the same endpoint keeps the credential and the route.
     await dialogShows(SAVED);
     await dialogLacks(PENDING);
     ok(configIs(seeded), 'A blank-token save altered the credential');
+    ok((await pageId()) === page, 'An unchanged Direct save replaced the page');
     await assertNoSecrets(secrets);
 
-    await typeInto(TOKEN, TOKEN_A); // Token-only change.
+    await typeInto(TOKEN, TOKEN_A); // Token-only change: a different route, applied live.
     await assertNoSecrets(secrets, true);
-    await save();
-    await dialogShows(PENDING);
-    await dialogShows('A different pairing token is saved.');
+    let before = await saveAndConnect();
     ok(configIs({ ...seeded, pairingToken: TOKEN_A }), 'The token was not replaced');
+    await waitFor(() => socketsTo(seeded.remoteUrl, before).length > 0, 'the replacement-token consumer');
+    ok(onlySocketsTo(seeded.remoteUrl, before), 'The replacement-token page contacted another endpoint');
+    await openManager();
+    await summaryShows('In use', 'Remote Imp credentials', seeded.remoteUrl);
+    await dialogLacks(PENDING);
     await assertNoSecrets(secrets);
 
     // A changed endpoint is bound to a new token; without one the save is rejected untouched.
     await typeInto(URL_FIELD, alternate);
     await dialogShows('Enter the pairing token for this endpoint.');
-    const before = rawConfig();
+    const bytes = rawConfig();
     await save();
     await assertInvalid('Enter the pairing token for this endpoint.', TOKEN);
-    ok(bytesAre(before), 'A rejected endpoint change altered settings');
-    await typeInto(TOKEN, TOKEN_B); // Endpoint change.
-    await save();
-    await dialogShows(PENDING);
-    await dialogShows(alternate);
-    await dialogShows(seeded.remoteUrl);
+    ok(bytesAre(bytes), 'A rejected endpoint change altered settings');
+    await typeInto(TOKEN, TOKEN_B); // Endpoint change, applied live with no fallback to the old endpoint.
+    before = await saveAndConnect();
     ok(
       configIs({ mode: 'direct', remoteUrl: alternate, pairingToken: TOKEN_B }),
       'The endpoint was not saved',
     );
+    await waitFor(() => socketsTo(alternate, before).length > 0, 'the replacement endpoint consumer');
+    ok(onlySocketsTo(alternate, before), 'The replacement endpoint page fell back to the old endpoint');
+    await openManager();
+    await summaryShows('In use', 'Remote Imp credentials', alternate);
+    await dialogLacks(PENDING);
     await assertNoSecrets(secrets);
 
     await choose('client-location', 'local'); // Mode change; cancel keeps, confirm removes.
@@ -1399,14 +1728,17 @@ const phases = {
       'Cancelling removal changed settings',
     );
     await save();
-    await click(`${DIALOG} button`, 'Remove credentials and save');
-    await dialogShows(SAVED_PENDING);
-    await dialogShows(PENDING);
+    before = await saveAndConnect('Remove credentials and save');
     const removed = config();
     ok(
       removed.mode === 'local' && !removed.pairingToken && !removed.remoteUrl,
       'Credentials were not removed',
     );
+    await waitFor(() => socketsTo(LOCAL_STATE, before).length > 0, 'the Local consumer');
+    ok(onlySocketsTo(LOCAL_STATE, before), 'Local contacted a removed Direct endpoint');
+    await openManager();
+    await summaryShows('In use', 'This computer');
+    await dialogLacks(PENDING);
     await assertNoSecrets(secrets);
     await closeManager('footer', MANAGER_TRIGGER);
   },
@@ -1478,29 +1810,124 @@ const phases = {
       'Direct code entry opened or replaced a consumer',
     );
   },
+
+  // Live replacement between the desktop node and a running external endpoint in one desktop process.
+  async switch() {
+    const local = await syntheticRoute(8787, 'LocalSwitchFixture', 72);
+    const external = await syntheticRoute(8789, 'ExternalSwitchFixture', 61);
+    const alert = 'Switch fixture alert';
+    try {
+      await setView('expanded', 'dark');
+      await closeSettings();
+      local.publish();
+      await hudShows(local.name, local.hp);
+      await defineAction('Look', 'look');
+      await defineAlert(alert);
+
+      let served = await local.consumer();
+      await invokeSaved('Look');
+      served.answer(await served.dispatch());
+      await waitFor(
+        async () => (await actionFeedback())?.startsWith('Forwarded'),
+        'the forwarded Local action',
+      );
+
+      // While an action is in flight, Save and connect writes nothing and pauses nothing.
+      const held = await local.consumer();
+      const page = await pageId();
+      const localStates = await liveSocketsTo(LOCAL_STATE);
+      const requested = network.created.length;
+      const refusal = await requestSwitchDuringAction();
+      ok(
+        refusal === 'Wait for the current action to finish, then save again.',
+        'A save was admitted during an action',
+      );
+      const pending = await held.dispatch();
+      ok(configIs({ mode: 'local' }), 'A refused save wrote settings');
+      ok((await pageId()) === page, 'A refused save replaced the page');
+      ok(
+        localStates.every((id) => !network.closed.has(id)) && socketsTo(LOCAL_STATE, requested).length === 0,
+        'A refused save paused the consumer',
+      );
+      held.answer(pending);
+      await waitFor(
+        () => socketsTo(LOCAL_ACTION).every(({ id }) => network.closed.has(id)),
+        'the held action to settle',
+      );
+
+      // The dialog still requests External: the Local consumer retires before the replacement page boots.
+      let before = await saveAndConnect();
+      ok(config().mode === 'external', 'External was not saved');
+      external.publish();
+      await hudShows(external.name, external.hp);
+      await waitFor(() => localStates.every((id) => network.closed.has(id)), 'the Local consumer to close');
+      await bodyLacks(local.name);
+      await assertPreferences('Look', alert);
+
+      // The context is valid on both routes; a new action reaches only the External endpoint, once.
+      const retired = await local.consumer();
+      served = await external.consumer();
+      await invokeSaved('Look');
+      served.answer(await served.dispatch());
+      await waitFor(
+        async () => (await actionFeedback())?.startsWith('Forwarded'),
+        'the forwarded External action',
+      );
+      ok(retired.idle(), 'The retired Local route received an action');
+      ok(onlySocketsTo('ws://127.0.0.1:8789/', before), 'The External page contacted the Local endpoint');
+
+      await openManager();
+      await summaryShows('In use', 'Own SSH tunnel');
+      await dialogLacks(PENDING);
+      await choose('client-location', 'local');
+      const forwarded = socketsTo(FORWARD_STATE).map(({ id }) => id);
+      before = await saveAndConnect();
+      ok(configIs({ mode: 'local' }), 'Local was not saved');
+      local.publish();
+      await hudShows(local.name, local.hp);
+      await waitFor(() => forwarded.every((id) => network.closed.has(id)), 'the External consumer to close');
+      ok(onlySocketsTo('ws://127.0.0.1:8787/', before), 'The Local page contacted the External endpoint');
+      await bodyLacks(external.name);
+      await assertPreferences('Look', alert);
+      await openManager();
+      await summaryShows('In use', 'This computer');
+      await dialogLacks(PENDING);
+      await screenshot('installed-live-switch.png');
+      await closeManager('footer', MANAGER_TRIGGER);
+    } finally {
+      local.close();
+      external.close();
+    }
+  },
 };
 
 const environment = browser ? 'Controlled Chromium' : 'Installed';
 try {
   if (!Object.hasOwn(phases, phase)) throw new Error(`Unknown phase ${phase}`);
-  let socketAttempts = 0;
-  const inactive = ['first', 'deferred', 'invalid'].includes(phase);
+  const fresh = ['first', 'deferred', 'invalid'].includes(phase);
+  await cdp('Network.enable');
   if (browser) {
     await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setupManagedCheckBrowser})()` });
     await reloadPage();
-  } else if (inactive) {
-    // Attach before a fresh renderer boot so even an immediately rejected consumer is observable.
-    socket.addEventListener('message', ({ data }) => {
-      if (JSON.parse(data).method === 'Network.webSocketCreated') socketAttempts++;
-    });
-    await cdp('Network.enable');
+  } else if (phase !== 'managed-diagnostic') {
+    // Imp's own first navigation must commit first; reloading a pending navigation would cancel it.
+    await waitFor(
+      () =>
+        evaluate(`location.href === ${J(pageUrl)} && document.readyState === 'complete'`).catch(() => false),
+      'the first Imp page',
+    );
+    // A fresh page booted after attaching makes every consumer and action socket of the phase observable.
+    // The Managed diagnostic keeps its first page: its fixture audits that exact consumer.
     await reloadPage();
-  } else {
+  }
+  if (!fresh) {
     await waitFor(() => visible('button[aria-label="Settings"]'), 'the configured HUD');
     ok(!(await visible(SETUP_TRIGGER)), 'A configured desktop offered first-use setup');
   }
   await phases[phase]();
-  if (inactive) ok(socketAttempts === 0, 'An inactive desktop attempted a consumer or action connection');
+  if (['first', 'invalid'].includes(phase)) {
+    ok(network.created.length === 0, 'An inactive desktop attempted a consumer or action connection');
+  }
   process.stdout.write(`${environment} connection UI phase ${phase} passed.\n`);
 } catch (error) {
   // Messages are fixed strings, but redact token- and digest-shaped runs in case a CDP error carries one.
@@ -1511,6 +1938,16 @@ try {
     const category = Object.entries(CHECK_COPY).find(([, prefix]) => text?.startsWith(prefix))?.[0];
     console.error(`Installed Managed status: ${category ?? (text ? 'other' : 'empty')}`);
   }
+  if (phase === 'switch') {
+    const text = await actionFeedback().catch(() => null);
+    console.error('Installed action state:', {
+      feedback:
+        Object.entries(ACTION_COPY).find(([, prefix]) => text?.startsWith(prefix))?.[0] ??
+        (text ? 'other' : 'none'),
+      localActions: socketsTo(LOCAL_ACTION).length,
+      forwardActions: socketsTo('ws://127.0.0.1:8789/action').length,
+    });
+  }
   // Allowlisted booleans/enums only. Never print the form, configuration object or native error.
   const state = await evaluate(`(() => {
     const d = document.querySelector('.connection-dialog');
@@ -1518,7 +1955,8 @@ try {
     return { open: !!d, local: selected('client-location') === 'local',
       external: selected('remote-method') === 'external', submitEnabled: !!d?.querySelector('button[type=submit]:enabled'),
       error: !!d?.querySelector('.error'), saved: !!d?.querySelector('.saved-message'),
-      pending: !!d?.innerText.includes('Saved for next launch') };
+      pending: !!d?.innerText.includes('Saved for next launch'), page: location.href === ${J(pageUrl)},
+      mounted: !!document.getElementById('app')?.childElementCount };
   })()`).catch(() => null);
   console.error('Installed form state:', state);
   process.exitCode = 1;

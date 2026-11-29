@@ -80,8 +80,10 @@ server file, proxy configuration, log, screenshot, or support message.
 2. Enter `wss://imp.example.com/state` (with your hostname) in **WSS state URL**.
    The URL must use `wss://`, end in `/state`, and have no user info, query, or
    fragment. Paste the 43-character token separately into **Pairing token**.
-3. Select **Save**, then use **Quit Imp** in the tray and reopen Imp. Save
-   applies the settings on next start; it does not test the connection or
+3. Select **Save and connect**. Imp saves the settings and reconnects the HUD
+   to the new endpoint in the same session, without restarting. With a
+   published installer up to v0.9.0, select **Save**, then use **Quit Imp** in
+   the tray and reopen Imp instead. Saving does not test the connection or
    rotate the server credential. The native desktop stores the token, but the
    settings form does not display it.
 4. With Imp capture loaded before login and GMCP working in TinyFugue, play
@@ -128,7 +130,8 @@ To pair with a supporting desktop: copy the code and paste it into the masked
 **Connection code** field of **Use remote Imp credentials**. The form is
 code-first unless a Direct connection is already saved. It then shows
 `Imp will connect to` and the decoded `wss://…/state` endpoint. **Review** it
-(stop if it isn't your server), then **Save** and quit and reopen Imp. A
+(stop if it isn't your server), then select **Save and connect** (with v0.9.0,
+**Save**, then quit and reopen Imp). A
 rejected code gets a generic message that doesn't echo it, and nothing is
 saved. **Enter URL and token manually** switches to the usual two fields and
 clears the code. Only in manual entry can a blank token keep the saved credential.
@@ -195,19 +198,22 @@ code reached you over an untrusted channel, treat the token as exposed and rotat
 
   For the NAT configuration, append `--verify-via-loopback` to the command.
   Successful rotation replaces the credential for **every** paired desktop;
-  paste the new token into each approved desktop, save and restart. Failed
+  paste the new token into each approved desktop and select **Save and
+  connect** (with v0.9.0, save and restart). Failed
   rotation can restore the prior credential. If a compromised token might
   still work, stop the gateway with `systemctl --user stop imp-gateway.service`
   and treat it as a containment issue before retrying. See the
   [operator rotation and verification details](operator-reference.md#direct-wss-gateway-advanced).
 
 - To remove Direct credentials **from this desktop**, choose a different route
-  in the Connection dialog and select **Save**, then **Remove credentials and
+  in the Connection dialog and save it, then select **Remove credentials and
   save**. **Cancel** at that confirmation keeps the saved Direct configuration.
-  The switch takes effect when you quit and reopen Imp. This removes the saved
-  URL and token on this desktop only; it does not revoke the token or stop the
-  server. Returning to Direct requires entering both fields again. If no
-  authorized copy of the token remains, rotate it on the server as above.
+  Switching to Local or External applies at once in source builds after v0.9.0;
+  a server login, and any switch in v0.9.0, applies when you quit and reopen Imp.
+  This removes the saved URL and token on this desktop only; it does not
+  revoke the token or stop the server. Returning to Direct requires entering
+  both fields again. If no authorized copy of the token remains, rotate it on
+  the server as above.
 
 Use the Connection dialog rather than editing native settings by hand.
 The [native configuration paths](operator-reference.md#desktop-configuration-files-for-diagnostics)

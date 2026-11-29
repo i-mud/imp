@@ -163,6 +163,17 @@ impl TunnelSupervisor {
         self.status.lock().clone()
     }
 
+    /// Reflects a live switch between routes for which Imp owns no SSH
+    /// process. A Managed supervisor is replaced only by restarting Imp.
+    pub fn select_unowned(&self, direct: bool) {
+        debug_assert!(self.worker.lock().is_none() && self.child.lock().is_none());
+        self.set_diagnostic(if direct {
+            TunnelDiagnostic::Direct
+        } else {
+            TunnelDiagnostic::External
+        });
+    }
+
     /// Terminates the child this supervisor owns, if any, and joins its
     /// worker thread. Idempotent; a no-op on an external-mode instance, and
     /// on a managed instance that never started a worker (an unrelated

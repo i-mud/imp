@@ -555,7 +555,7 @@ it('keeps recovery accessible for unavailable settings even after dismissing fir
   await expectFocus(control('[data-connection-setup-trigger]'));
 });
 
-it.for([
+it.for<[string, string, string]>([
   ['an invalid Managed target', 'managed mode requires a non-empty sshTarget', 'Enter your SSH target.'],
   [
     'a check still retiring after reload',
@@ -579,8 +579,11 @@ it.for([
     });
     const save = vi
       .spyOn(tunnel, 'saveConnectionSettings')
-      .mockRejectedValueOnce(error)
-      .mockResolvedValueOnce({ running: external, saved: { ...external, ...updated }, pendingRestart: true });
+      .mockResolvedValueOnce({ outcome: 'refused', error })
+      .mockResolvedValueOnce({
+        outcome: 'restart_required',
+        settings: { running: external, saved: { ...external, ...updated }, pendingRestart: true },
+      });
     mountHud('expanded');
     click(shortcut('Settings'));
     click(control('[data-connection-manager-trigger]'));
@@ -592,13 +595,18 @@ it.for([
     click(control('button[type="submit"]'));
     await waitForDomTransition(() => !!document.querySelector('button[type="submit"]:enabled'), signal);
     expect(control('.connection-dialog [role="alert"]').textContent).toBe(message);
-    expect(save).toHaveBeenCalledExactlyOnceWith(updated);
+    expect(save).toHaveBeenCalledExactlyOnceWith(updated, false);
     expect(document.querySelector('.connection-dialog .saved-message')).toBeNull();
     expect(control<HTMLInputElement>('input[name="ssh-target"]').value).toBe('avatar');
     click(control('button[type="submit"]'));
     await waitForDomTransition(() => !!document.querySelector('.connection-dialog .saved-message'), signal);
-    expect(save.mock.calls).toEqual([[updated], [updated]]);
-    expect(control('.connection-dialog .saved-message').textContent).toContain('Saved. Restart Imp');
+    expect(save.mock.calls).toEqual([
+      [updated, false],
+      [updated, false],
+    ]);
+    expect(control('.connection-dialog .saved-message').textContent).toContain(
+      'Saved, but not in use yet. Restart Imp',
+    );
   },
 );
 

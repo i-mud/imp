@@ -34,11 +34,15 @@
   import { freshnessOf, type HudModel } from '../lib/hud/model.ts';
   import type { TextSourceListener } from '../lib/hud/store.svelte.ts';
   import {
+    connectsLive,
     loadConnectionSettings,
     managedCheckRestartRequired,
     MANAGED_CHECK_RESTART_MESSAGE,
+    reloadPage,
     RETIREMENT_UNCONFIRMED,
     saveConnectionSettings,
+    type ConnectionMode,
+    type ConnectionSettings,
     type ConnectionSettingsState,
     type ConnectionSettingsUpdate,
   } from '../lib/tunnel.ts';
@@ -68,12 +72,14 @@
         model: HudModel;
         actionSink: ActionSink;
         subscribeText: (listener: TextSourceListener) => () => void;
+        consumer?: { suspend(): void; resume(): void };
       }
     | {
         setupState: 'unconfigured' | 'unavailable';
         model?: never;
         actionSink?: never;
         subscribeText?: never;
+        consumer?: never;
       };
 
   const ACTION_SUCCESS_MS = 3000;
@@ -82,8 +88,12 @@
   const CONNECTION_FILE_UNREADABLE =
     'Imp could not read tunnel.json. Restore a valid file or move it aside, then restart Imp.';
   const CONNECTION_FILE_CHANGED = 'Connection settings changed on disk. Restart Imp before saving again.';
+  const ACTION_PENDING = 'Wait for the current action to finish, then save again.';
+  const RELOAD_FAILED = 'Imp could not reload the HUD. Quit and reopen Imp.';
 
-  let { model, actionSink, subscribeText, setupState }: HudProps = $props();
+  let { model, actionSink, subscribeText, setupState, consumer }: HudProps = $props();
+  // Set before a save that may replace the route; only a definitive refusal or unchanged route clears it.
+  let routeChanging = false;
   let setupDismissed = $state(loadSetupDismissed());
   let setupPendingRestart = $state(false);
   let displayMode = $state(loadDisplayMode());
@@ -313,51 +323,91 @@
     );
   }
 
+  // Native code decides what activates; this only avoids pausing the consumer when nothing can change live.
+  function mayReplaceRoute(running: ConnectionSettings | null, mode: ConnectionMode): boolean {
+    return connectsLive(running, mode) && (running?.mode !== mode || mode === 'direct');
+  }
+
+  // The old consumer is retired before the page goes; the new page boots on the native running route.
+  function replacePage(): Promise<boolean> {
+    consumer?.suspend();
+    try {
+      reloadPage();
+    } catch {
+      connectionSaveError = RELOAD_FAILED;
+    }
+    return new Promise(() => {});
+  }
+
   async function setConnectionSettings(update: ConnectionSettingsUpdate): Promise<boolean> {
     connectionSaveError = null;
-
-    try {
-      connectionSettings = await saveConnectionSettings(update);
-      setupPendingRestart = connectionSettings.pendingRestart;
-      return true;
-    } catch (error) {
-      switch (error) {
-        case RETIREMENT_UNCONFIRMED:
-          break;
-        case CONNECTION_FILE_UNREADABLE:
-        case CONNECTION_FILE_CHANGED:
-        case 'Wait for the connection check to finish, then try saving again.':
-          connectionSaveError = error;
-          break;
-        case 'managed mode requires a non-empty sshTarget':
-          connectionSaveError = 'Enter your SSH target.';
-          break;
-        case 'direct pairing token is required when changing the remote URL':
-          connectionSaveError = 'Enter the pairing token for this endpoint or restore the saved URL.';
-          break;
-        case 'direct pairing token is required':
-        case 'direct pairing token is invalid':
-        case 'direct pairing token must be canonical 256-bit base64url':
-          connectionSaveError = 'Enter a valid 43-character pairing token from the server.';
-          break;
-        case 'direct remote URL is invalid':
-        case 'direct remote URL must use wss':
-        case 'direct remote URL must include a host':
-        case 'direct remote URL must not contain credentials':
-        case 'direct remote URL must not contain query or fragment data':
-        case 'direct remote URL must end at /state':
-          connectionSaveError =
-            'Enter a WSS state URL ending in /state, with no credentials, query, or fragment.';
-          break;
-        default:
-          connectionSaveError = 'Could not save native connection settings.';
-      }
+    // A pending action could still reach the old route; refuse before anything is saved.
+    if (actionInvocation.pendingActionId !== null) {
+      connectionSaveError = ACTION_PENDING;
       return false;
     }
+    if (routeChanging) return false;
+    routeChanging = true;
+    const connect = mayReplaceRoute(connectionSettings?.running ?? null, update.mode);
+    if (connect) consumer?.suspend();
+
+    let result;
+    try {
+      result = await saveConnectionSettings(update, connect);
+    } catch {
+      // The route may already have changed; never resume the old consumer on a guess.
+      if (connect) return replacePage();
+      routeChanging = false;
+      connectionSaveError = 'Could not save native connection settings.';
+      return false;
+    }
+    if (result.outcome === 'activated' || result.outcome === 'stale') return replacePage();
+
+    if (connect) consumer?.resume();
+    routeChanging = false;
+    if (result.outcome !== 'refused') {
+      connectionSettings = result.settings;
+      setupPendingRestart = result.settings.pendingRestart;
+      return true;
+    }
+
+    switch (result.error) {
+      case RETIREMENT_UNCONFIRMED:
+        break;
+      case CONNECTION_FILE_UNREADABLE:
+      case CONNECTION_FILE_CHANGED:
+      case 'Wait for the connection check to finish, then try saving again.':
+      case 'Imp is closing. Reopen it before saving connection settings.':
+        connectionSaveError = result.error;
+        break;
+      case 'managed mode requires a non-empty sshTarget':
+        connectionSaveError = 'Enter your SSH target.';
+        break;
+      case 'direct pairing token is required when changing the remote URL':
+        connectionSaveError = 'Enter the pairing token for this endpoint or restore the saved URL.';
+        break;
+      case 'direct pairing token is required':
+      case 'direct pairing token is invalid':
+      case 'direct pairing token must be canonical 256-bit base64url':
+        connectionSaveError = 'Enter a valid 43-character pairing token from the server.';
+        break;
+      case 'direct remote URL is invalid':
+      case 'direct remote URL must use wss':
+      case 'direct remote URL must include a host':
+      case 'direct remote URL must not contain credentials':
+      case 'direct remote URL must not contain query or fragment data':
+      case 'direct remote URL must end at /state':
+        connectionSaveError =
+          'Enter a WSS state URL ending in /state, with no credentials, query, or fragment.';
+        break;
+      default:
+        connectionSaveError = 'Could not save native connection settings.';
+    }
+    return false;
   }
 
   function invokeDefinition(definition: ActionDefinition): void {
-    if (model === undefined || actionSink === undefined) return;
+    if (model === undefined || actionSink === undefined || routeChanging) return;
     const context = model.context;
     void invokeAction(actionInvocation, actionSink, context, definition);
   }

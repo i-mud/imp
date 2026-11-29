@@ -66,6 +66,18 @@ export interface ConnectionSettingsState {
   readonly pendingRestart: boolean;
 }
 
+/**
+ * Native result of one save-and-connect request. `refused` changed nothing;
+ * after `activated` or `stale` only a new page may consume or change settings.
+ */
+export type SaveOutcome =
+  | {
+      readonly outcome: 'activated' | 'unchanged' | 'restart_required';
+      readonly settings: ConnectionSettingsState;
+    }
+  | { readonly outcome: 'stale' }
+  | { readonly outcome: 'refused'; readonly error: string };
+
 export interface ConnectionSettingsUpdate {
   readonly mode: ConnectionMode;
   readonly sshTarget?: string;
@@ -109,6 +121,8 @@ export const managedCheckRestartRequired = readonly(checkRestartRequired);
 const MANAGED_CHECK_SEQUENCE_KEY = 'imp.managed-check-sequence';
 
 const POLL_INTERVAL_MS = 2_000;
+// The generation native code issued to this page at boot; only it may change settings.
+let pageGeneration: number | null = null;
 
 const DETAIL_BY_DIAGNOSTIC: Partial<Record<TunnelDiagnostic, string>> = {
   local_port_unavailable: 'Local forwarded port is unavailable.',
@@ -128,7 +142,7 @@ function isTauriRuntime(): boolean {
 }
 
 /**
- * Returns the renderer-facing native connection tuple.
+ * Boots this page against the native running route.
  *
  * Browser relay development has no native configuration. A missing or failed
  * bridge in the desktop build must not fall back to the development endpoint.
@@ -143,7 +157,11 @@ export async function loadConnectionConfig(): Promise<RuntimeConnectionConfig> {
   }
 
   try {
-    return await invoke<RuntimeConnectionConfig>('connection_config');
+    const { generation, ...config } = await invoke<RuntimeConnectionConfig & { readonly generation: number }>(
+      'connection_config',
+    );
+    pageGeneration = Number.isSafeInteger(generation) ? generation : null;
+    return config;
   } catch {
     return {
       mode: 'unavailable',
@@ -167,23 +185,61 @@ export async function loadConnectionSettings(): Promise<ConnectionSettingsState 
 }
 
 /**
- * Persists native connection settings for the next application start.
- *
- * This intentionally does not mutate the current runtime transport.
+ * Saves native connection settings from this page. With `connect`, native code
+ * also makes them the running route when no owned SSH process would change, so
+ * the caller must already have retired its consumer. A rejected promise means
+ * the outcome is unknown, never that nothing changed.
  */
 export async function saveConnectionSettings(
   update: ConnectionSettingsUpdate,
-): Promise<ConnectionSettingsState> {
+  connect: boolean,
+): Promise<SaveOutcome> {
   if (!isTauriRuntime()) {
     throw new Error('Native connection settings are unavailable outside Tauri.');
   }
-  if (get(checkRestartRequired)) throw RETIREMENT_UNCONFIRMED;
+  if (get(checkRestartRequired)) return { outcome: 'refused', error: RETIREMENT_UNCONFIRMED };
+  // Without a boot identity only a new page can learn what is running.
+  if (pageGeneration === null) return { outcome: 'stale' };
 
+  const result = await invoke<SaveOutcome>('save_connection_settings', {
+    generation: pageGeneration,
+    connect,
+    update,
+  });
+  if (result.outcome === 'refused' && result.error === RETIREMENT_UNCONFIRMED) checkRestartRequired.set(true);
+  return result;
+}
+
+/** Managed SSH routes still switch only on restart; other saves can connect right away. */
+export function connectsLive(running: ConnectionSettings | null, mode: ConnectionMode): boolean {
+  return mode !== 'managed' && running?.mode !== 'managed';
+}
+
+/** Replaces this page through the normal startup path; retire its consumer first. */
+export function reloadPage(): void {
+  globalThis.location.reload();
+}
+
+/**
+ * Restores native check admission for a new page: a check started before a
+ * reload keeps blocking checks and saves until it retires, and a retirement
+ * fault stays visible. A page never clears a native fault.
+ */
+export async function restoreManagedCheckState(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  checkPending.set(true);
   try {
-    return await invoke<ConnectionSettingsState>('save_connection_settings', { update });
-  } catch (error) {
-    if (error === RETIREMENT_UNCONFIRMED) checkRestartRequired.set(true);
-    throw error;
+    for (;;) {
+      const state = await invoke<{ readonly checkActive: boolean; readonly restartRequired: boolean }>(
+        'managed_check_state',
+      );
+      if (state.restartRequired) checkRestartRequired.set(true);
+      if (!state.checkActive) break;
+    }
+  } catch {
+    // Native admission still refuses checks and saves; only this page's hint is missing.
+  } finally {
+    checkPending.set(false);
   }
 }
 

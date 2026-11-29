@@ -141,6 +141,45 @@ describe('RelayActionSink', () => {
       vi.useRealTimers();
     }
   });
+
+  it('never sends from a late open after the action has settled', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const sink = new RelayActionSink({
+        url: 'wss://example.test/action',
+        authenticationToken: 'pairing-token',
+        timeoutMs: 50,
+        webSocketFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      });
+      const timedOut = sink.send(context, 'north');
+      vi.advanceTimersByTime(50);
+      await expect(timedOut).resolves.toEqual({ status: 'unknown', detail: 'Relay action timed out.' });
+      sockets[0]?.emit('open', new Event('open'));
+      expect(sockets[0]?.sent).toEqual([]);
+
+      const answered = sink.send(context, 'south');
+      const socket = sockets[1];
+      if (socket === undefined) throw new Error('expected action socket');
+      socket.emit('open', new Event('open'));
+      socket.emit(
+        'message',
+        new MessageEvent('message', {
+          data: JSON.stringify({ type: 'action-result', protocol: 2, status: 'forwarded', detail: null }),
+        }),
+      );
+      await expect(answered).resolves.toEqual({ status: 'forwarded', detail: null });
+      socket.emit('open', new Event('open'));
+      expect(socket.sent).toHaveLength(2);
+      expect(sockets).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('MockActionSink', () => {

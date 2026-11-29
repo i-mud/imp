@@ -135,7 +135,9 @@ settings; switching to separate fields is optional.
    If your version doesn't show this control, use the
    [terminal preflight](#terminal-preflight).
 2. Select **Save**, choose **Quit Imp** in the tray, then reopen Imp to apply
-   the change. A check result is not a requirement for saving.
+   the change. Server login changes still need this restart, also in source
+   builds after v0.9.0 that switch other connections live. A check result is
+   not a requirement for saving.
 3. In TinyFugue, select the intended world and play. Setup is complete when
    Imp shows your intended character and the vitals visibly update.
 
@@ -198,9 +200,13 @@ there to stop your forward.
 
 In Imp, select **Set up connection** or open **Settings → Connection →
 Manage**. Choose **On another computer or server → Advanced → Use my own SSH
-tunnel** and select **Save**. Use **Quit Imp** in the tray and reopen Imp to
-apply the change. If you already saved External SSH, restart only if you
-haven't reopened Imp since saving.
+tunnel**. In source builds after v0.9.0, select **Save and connect**: the HUD
+switches to your tunnel without restarting Imp. With a published installer up
+to v0.9.0, select **Save**, then use **Quit Imp** in the tray and reopen Imp;
+if you already saved External SSH, restart only if you haven't reopened Imp
+since saving. Switching from a running server login to External SSH still
+applies only after you quit and reopen Imp. Imp never starts or stops your
+tunnel.
 
 In [v0.5.4](../docs/install-windows.md#published-v054), an unchanged fresh
 install already uses **External**. If switching from another mode in that

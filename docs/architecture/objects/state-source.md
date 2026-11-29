@@ -39,8 +39,9 @@ Selected by:
 
 - `createRuntimeClients()` in `config.ts` selects the source and action sink.
   Browser development defaults to `mock` and can choose a source with
-  `VITE_IMP_SOURCE`. The native desktop always uses the startup transport
-  selection supplied by `connection_config`; it cannot opt into mock.
+  `VITE_IMP_SOURCE`. The native desktop always uses the running transport
+  selection that `connection_config` supplies to this page; it cannot opt
+  into mock.
   An absent or unavailable runtime configuration disables the state and
   action consumers; it does not fall back to a loopback relay. Local mode
   uses the desktop-owned node on `127.0.0.1:8787`. External and Managed SSH
@@ -55,9 +56,10 @@ Selected by:
 
 - Native connection settings use separate `connection_settings` and
   `save_connection_settings` Tauri commands. They expose safe summaries and
-  a pending-restart flag, not the credential-bearing runtime tuple. They
-  persist configuration for a future application start and do not mutate the
-  `RuntimeConnectionConfig` selected for the running source/action clients.
+  a pending-restart flag, not the credential-bearing runtime tuple. A save
+  that asks to connect may change the running route, but never the clients of
+  the current page: the page retires them and reloads, and the next page
+  builds new ones from `connection_config`.
 
 Consumed by:
 
@@ -77,14 +79,18 @@ Two requirements land on it:
 
 Both hold because the UI's only contract is `SourceEvent`. Native setup
 establishes the local-node supervisor and, when configured, the SSH and gateway
-supervisors. Renderer startup then loads the native startup selection and
+supervisors. Renderer startup then loads the native running selection and
 `config.ts` constructs the matching source and action sink only when a relay
 transport was selected. In a native relay build, opting out of first-use
 setup leaves the HUD usable for Settings but does not synthesize game data.
 
-The Settings UI is intentionally outside that runtime selection seam. It may
-edit what the next process will select, but it does not hot-swap a
-`StateSource`, `ActionSink`, or `TunnelSupervisor` in the current process.
+The Settings UI is intentionally outside that runtime selection seam. A
+live switch never hot-swaps a `StateSource` or `ActionSink` within a page: the
+page stops its source (restarting it on the same route only after a definitive
+refusal) and is replaced by a new page whose `createRuntimeClients()` reads the
+new running selection. It never replaces a `TunnelSupervisor`; Managed SSH
+changes wait for the next process. See
+[live route replacement](../processes/connection-lifecycle.md#live-route-replacement).
 
 Loopback runtime modes also supply a synchronous diagnostic accessor to
 `RelayStateSource`. Local mode reads local-node diagnostics; Managed and
@@ -116,7 +122,9 @@ prevents source reconnect behavior from replaying a command.
 ## Invariants
 
 - No component imports `mock.ts` or `relay.ts`. Only `config.ts` does.
-- `stop()` must cancel every timer and prevent further reconnects.
+- `stop()` must cancel every timer and prevent further reconnects. A stopped
+  source never sends from, or delivers events of, its retired socket, and a
+  later `start()` opens a fresh one; live route replacement relies on this.
 - Decode failures emit `protocol-error` and never a state change.
 - `unknown_type` is ignored silently - it is forwards compatibility, not a
   fault. See `packages/protocol/SPEC.md`.
@@ -131,4 +139,6 @@ prevents source reconnect behavior from replaying a command.
 
 Status: verified
 Verified against: current `config.ts` selection logic and `vite.config.ts`
-environment exposure; HUD rendering mock vitals confirmed in a browser.
+environment exposure; HUD rendering mock vitals confirmed in a browser; live
+route replacement in `apps/desktop/test/connection-switch.dom.test.ts` and
+`apps/desktop/test/relay-source.test.ts`.

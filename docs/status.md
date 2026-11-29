@@ -200,6 +200,56 @@ character's vitals update during play. Strict Guided gameplay stays deferred.
 Published-artifact gameplay acceptance and independent player onboarding
 remain outstanding (29.7).
 
+**29.5b implemented, not yet released: live switching without owned gameplay
+processes.** **Save and connect** is one native transaction: it checks the
+page generation and the existing save admission, validates and atomically
+persists the exact update, and applies that same configuration as the running
+route when neither it nor the running route is Managed SSH. First setup,
+Local, External SSH and Direct WSS switches, a changed Direct endpoint and a
+same-endpoint replacement token therefore apply without restarting Imp. The
+HUD refuses while an action is pending (writing nothing), retires its state
+consumer first, and reloads onto the new running route; refusals resume the
+same route without restoring an actionable context. A missing reply or a
+superseded page reloads instead of resuming. Changes to or from Managed SSH,
+including changed destinations, are saved and stay restart-required; the
+Managed supervisor, the desktop node and the producer-side gateway are never
+replaced. A reloaded page restores a pending or faulted Managed check from
+native state. The on-disk format is unchanged.
+
+Evidence by kind:
+
+- **Native and renderer tests:** store tests cover exact-configuration
+  activation, stale and replayed requests, equivalent saves, Managed
+  restart-only saves, refusals that keep the page, declined activation during
+  exit and a boot waiting behind a held save; admission tests cover the
+  restored fault and exit after admission. DOM tests with the real App, HUD,
+  store and clients cover consumer retirement before IPC, pending-action
+  refusal, refusal resume, unknown or stale outcomes, a failed reload, retired
+  reconnect timers and a restored fault.
+- **Authenticated Direct source fixture:** `npm run test:direct-code` now runs
+  two servers behind the disposable TLS edge with one shared state context:
+  native save-and-connect from first setup, A to B, a rotated token and an
+  offline endpoint, then Local with no token left running; renderer pages that
+  switch A to B without carrying state, credentials or actions, a replaced
+  token refused while its replacement works, and an offline route that retries
+  only itself. All six renderer scenarios passed in WSL2 before publication.
+- **Controlled Chromium:** `browser-direct` and `browser-managed` passed with
+  the updated restart-only save contract; this is renderer evidence only.
+- **Installed candidate:** the pull request's Windows workflow extends the
+  installed NSIS/WebView2 gate with live first setup, Local to External,
+  Direct token, endpoint and removal switches, code switches, an External
+  relay `switch` phase with a held action, and a reload during a held Managed
+  check. Its exact-head result is recorded on the pull request.
+- **Published-artifact acceptance:** none.
+
+Limits: an equivalent Direct save briefly reconnects the same route because
+only native code can compare the stored token. The pending-action refusal
+depends on the action still being in flight; an action that already settled as
+uncertain stays uncertain. Installed Direct switching uses reserved endpoints,
+so it proves the WebView's socket targets, not authentication; authenticated
+Direct switching is source-fixture evidence. The installed gate runs without
+the producer-side gateway. Managed live switching remains future 29.5 work.
+
 ## Slice 28 — External Alpha Readiness
 
 **In progress.** The 28.0 audit is complete; it inspected

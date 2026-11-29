@@ -170,12 +170,16 @@ gateway:
   [validated state endpoint](../processes/managed-runtime.md#desktop-tunnel-boundary),
   never merely because the mode is still Direct;
 - switching from Direct to another mode removes the persisted Direct token and
-  URL rather than retaining stale credential material;
+  URL rather than retaining stale credential material; when that switch, or a
+  replacement token or endpoint, is applied live, the native running route
+  drops the previous token in the same transaction and nothing falls back to it;
 - native configuration replacement is staged before replacing the previous
   file, and failed validation or persistence leaves the previous usable
   configuration intact;
 - the renderer may hold the active token transiently only to authenticate a
-  direct WSS connection;
+  direct WSS connection; each HUD page receives the running token once at boot,
+  retires its consumer before a live switch, and is replaced rather than
+  reused, so a retired page never presents its token to a replacement route;
 - possession of the token grants remote state observation and context-bound
   action requests for that Imp installation, so compromise requires
   rotation;

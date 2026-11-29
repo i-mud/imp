@@ -306,10 +306,12 @@ This diagnostic precondition does not change Managed gameplay configuration.
 The check has five seconds for SSH and the state exchange, then a separate
 one-second retirement budget. Cancellation requests cleanup; it is not
 proof that the child and its owned processes exited. If native code cannot
-confirm retirement during startup or teardown, it refuses further checks
-and connection saves until Imp restarts. This fault takes precedence over
-cancellation. It does not stop the running gameplay route, and a late
-result cannot update a newer draft.
+confirm retirement during startup or teardown, it refuses further checks,
+connection saves and live activations until Imp restarts. This fault takes
+precedence over cancellation. It does not stop the running gameplay route,
+and a late result cannot update a newer draft. A reloaded HUD page restores
+the fault, and waits for a check started by the page it replaced, through
+`managed_check_state`; no page can clear the fault.
 Isolation from `8789` means a successful check says nothing about whether
 the Managed gameplay forward can bind or which endpoint state and actions
 will reach after restart.
@@ -334,13 +336,13 @@ legacy configuration without `mode` is still External, not unconfigured.
 The local node and Mudlet package provisioning remain independent of the
 consumer choice.
 
-`ConnectionConfigStore` exposes renderer-safe summaries of the startup
+`ConnectionConfigStore` exposes renderer-safe summaries of the running
 selection and the saved settings: mode, SSH target or structured destination,
 Direct URL, and whether a Direct token exists. Reads through the settings API
 never return the token or a digest. The native store compares the saved
-configuration with its startup selection, including the actual credential,
+configuration with the running selection, including the actual credential,
 and exposes only the pending flag. A token-only replacement on the same
-endpoint therefore requires a restart even when the summaries look alike.
+endpoint is therefore a different route even when the summaries look alike.
 
 Writes are canonical by mode. Local and External clear unrelated transport
 material; Managed persists either the legacy `sshTarget` string or the
@@ -373,11 +375,24 @@ configuration intact. An invalid or unreadable configuration is not writable
 through the manager. Dismissing first-use setup writes only a HUD preference,
 not connection settings.
 
-Native setup selects the running transport and constructs its supervisors.
-The renderer uses that selection, not mutable saved settings, to construct
-its state and action consumers. A save changes the next application start
-only; it does not hot-swap the running source, action sink, node, gateway,
-or SSH supervisor.
+Native setup selects the startup route and constructs its supervisors. The
+running route then lives in `ConnectionConfigStore`, behind the same lock as
+saves and page boots, and the renderer derives its state and action consumers
+only from it, through the page boot tuple, never from mutable saved settings.
+One save-and-connect transaction persists the exact validated update and, when
+the page asked to connect, makes that configuration the running route if
+neither it nor the running route is Managed SSH. Local, External and Direct
+own no SSH process, so this changes only the running tuple and the inactive
+tunnel diagnostic; the node, gateway and any Managed SSH supervisor keep
+running. Any change to or from Managed SSH is saved for the next start and
+keeps the running route and its supervisor. Activation retires the page that
+requested it, a boot during a save waits for its outcome, and a request from a
+superseded page is reported stale without being written. Admission reuses the
+save reservation, so it waits for no check and is refused during a check,
+after a retirement fault, or once exit began; exit that starts after admission
+lets the save finish but declines its activation. Lock order is the store,
+then admission state, then tunnel status; a reservation is a token, not a held
+lock, and no blocking process work runs under either lock.
 
 ## Native desktop lifetime ownership
 
@@ -386,8 +401,8 @@ gateway keep Tauri's bundled sidecar resolution and argv; Managed SSH uses the
 system OpenSSH client with the foreground/nonpersistent policy above. These
 processes and the one-shot Managed check launch through the native lifetime
 ownership boundary, but the check is not owned by a gameplay supervisor.
-Saving settings still applies on next start; startup/adoption/retry decisions
-are unchanged.
+Managed SSH changes still apply on next start; startup/adoption/retry
+decisions are unchanged.
 
 The spawn API accepts executable, argv, and stdout policy rather than silently
 discarding `std::process::Command` settings. Runtime children inherit cwd and
@@ -595,3 +610,8 @@ OpenSSH/network recovery, the VPS loopback listener, or the post-reboot
 AVATAR/TinyFugue identity bootstrap; those are the `Real VPS/systemd behavior`,
 `Actual OpenSSH child`, `Relay bind`, `Identity bootstrap`, and
 `TinyFugue GMCP login hook` rows of the live-evidence table in `docs/status.md`.
+
+Live activation between Local, External and Direct (Slice 29.5b) is
+verified by native store and admission tests, the authenticated Direct
+fixture and installed candidate acceptance, not by the live evidence above.
+See [Slice 29 status](../../status.md#slice-29---connection-onboarding).

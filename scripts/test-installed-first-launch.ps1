@@ -242,13 +242,19 @@ function Wait-FixtureGone {
     throw 'Fixture listener, desktop or isolated WebView survived exit'
 }
 
-function Start-Desktop([string]$Log, [bool]$UseEnvironment, [ref]$Process, $ManagedFixture = $null) {
+function Start-Desktop([string]$Log, [bool]$UseEnvironment, [ref]$Process, $ManagedFixture = $null, $ExternalRelay = $null) {
     if ($ManagedFixture) {
         $Listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8787, 8788, 8789 -ErrorAction SilentlyContinue)
         if ($Listeners.Count -ne 2 -or ($Listeners.LocalPort -notcontains 8787) -or
             ($Listeners.LocalPort -notcontains 8789) -or
             ($Listeners | Where-Object { $_.LocalAddress -ne '127.0.0.1' -or $_.OwningProcess -ne $ManagedFixture.backendPid })) {
             throw 'The two isolated Managed fixture listeners do not match the owned loopback backend'
+        }
+    } elseif ($ExternalRelay) {
+        $Listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8787, 8788, 8789 -ErrorAction SilentlyContinue)
+        if ($Listeners.Count -ne 1 -or $Listeners[0].LocalPort -ne 8789 -or $Listeners[0].LocalAddress -ne '127.0.0.1' -or
+            $Listeners[0].OwningProcess -ne $ExternalRelay.ListenerPid) {
+            throw 'Only the external relay fixture may hold an Imp runtime port'
         }
     } else { Assert-RuntimePortsFree }
     try {
@@ -266,10 +272,10 @@ function Start-Desktop([string]$Log, [bool]$UseEnvironment, [ref]$Process, $Mana
     }
 }
 
-function Start-FixtureDesktop([string]$Log, [ref]$App, $ManagedFixture = $null) {
+function Start-FixtureDesktop([string]$Log, [ref]$App, $ManagedFixture = $null, $ExternalRelay = $null) {
     # The caller's finally owns the process as soon as Start-Desktop assigns it.
     # Same-context env-only launch first; the policy is a hosted-CI-only fallback.
-    Start-Desktop $Log ($CheckConnectionUi -and !$PolicyActive) $App $ManagedFixture
+    Start-Desktop $Log ($CheckConnectionUi -and !$PolicyActive) $App $ManagedFixture $ExternalRelay
     if (!$CheckConnectionUi) { return }
     if (Wait-DebugListener $App.Value 15) {
         if (!$PolicyActive -and !$script:EvidenceShown) {
@@ -281,7 +287,7 @@ function Start-FixtureDesktop([string]$Log, [ref]$App, $ManagedFixture = $null) 
     $Label = if ($PolicyActive) { 'policy' } else { 'env-only' }
     $Evidence = Write-LaunchEvidence $Label $App.Value (!$PolicyActive)
     $Fallback = !$PolicyActive -and $Elevated -and $env:IMP_ACCEPTANCE_RUNNER -eq 'github-hosted' -and $Evidence.HostHigh
-    if (!$Fallback -or $ManagedFixture) { throw 'Expected a loopback WebView2 debugger; no supported fallback applies here' }
+    if (!$Fallback -or $ManagedFixture -or $ExternalRelay) { throw 'Expected a loopback WebView2 debugger; no supported fallback applies here' }
     Stop-FixtureDesktop $App.Value $Log
     if (!$App.Value.HasExited) { throw 'Installed desktop is still running after cleanup' }
     $App.Value = $null
@@ -331,6 +337,56 @@ function Stop-FixtureDesktop($Process, [string]$Log) {
         }
     }
     Remove-Item $Log -ErrorAction SilentlyContinue
+}
+
+function Test-Descendant([int]$ProcessId, [int]$AncestorId) {
+    for ($Depth = 0; $Depth -lt 4 -and $ProcessId; $Depth++) {
+        if ($ProcessId -eq $AncestorId) { return $true }
+        $ProcessId = (Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId").ParentProcessId
+    }
+    return $false
+}
+
+# A production relay on the forwarded port stands in for a player's own SSH tunnel. Imp must consume
+# it as External and leave it running; only this harness ever stops it.
+function Start-ExternalRelay {
+    $Uv = (Get-Command uv.exe).Source
+    $Logs = Join-Path $env:TEMP ('imp-external-relay-' + [guid]::NewGuid())
+    $Relay = Start-Process -FilePath $Uv -WorkingDirectory (Split-Path $PSScriptRoot) -ArgumentList @(
+        'run --locked --project services/relay python -m imp_relay --port 8789'
+    ) -PassThru -RedirectStandardOutput "$Logs.out" -RedirectStandardError "$Logs.err"
+    $null = $Relay.Handle
+    $Fixture = [pscustomobject]@{ Process = $Relay; ListenerPid = 0; Logs = $Logs }
+    $Deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $Listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8789 -ErrorAction SilentlyContinue)
+        if ($Listeners) {
+            if ($Listeners.Count -ne 1 -or $Listeners[0].LocalAddress -ne '127.0.0.1' -or
+                !(Test-Descendant $Listeners[0].OwningProcess $Relay.Id)) {
+                throw 'Port 8789 is held by something other than the external relay fixture'
+            }
+            $Fixture.ListenerPid = [int]$Listeners[0].OwningProcess
+            return $Fixture
+        }
+        if ($Relay.HasExited) { throw 'The external relay fixture exited before listening' }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $Deadline)
+    throw 'The external relay fixture did not listen'
+}
+
+function Stop-ExternalRelay($Fixture) {
+    try {
+        if (!$Fixture.Process.HasExited) { $Fixture.Process.Kill($true) }
+        if (!$Fixture.Process.WaitForExit(15000)) { throw 'External relay fixture exit timeout' }
+    } finally {
+        Remove-Item "$($Fixture.Logs).out", "$($Fixture.Logs).err" -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-SingleNode([string]$Log) {
+    if (@(Select-String -Path $Log -Pattern '^imp: owned node pid=').Count -ne 1) {
+        throw 'The local node was restarted while connections changed'
+    }
 }
 
 function Invoke-ConnectionUi($Process, [string]$Phase, [int]$FixturePort = 0, [string]$ManagedFixtureDirectory) {
@@ -405,7 +461,7 @@ function Test-InstalledManagedDiagnostic([int]$BlockedPort) {
             $Filter = "ParentProcessId=$DesktopId AND Name='ssh.exe'"
             if (Get-CimInstance Win32_Process -Filter $Filter) { throw 'SSH child existed before checking' }
             [IO.File]::WriteAllText((Join-Path $Directory 'ssh-observer-ready'), '')
-            foreach ($Check in 1..3) {
+            foreach ($Check in 1..4) {
                 $Request = Join-Path $Directory "ssh-check-$Check"
                 while (!(Test-Path -LiteralPath $Request)) { Start-Sleep -Milliseconds 50 }
                 $Candidates = @(Get-CimInstance Win32_Process -Filter $Filter)
@@ -552,6 +608,7 @@ if ($CheckConnectionUi) {
                 @{ Phase = 'managed-structured'; Config = @{ mode = 'local' } },
                 @{ Phase = 'managed-restart' },
                 @{ Phase = 'external'; Config = @{ mode = 'external' } },
+                @{ Phase = 'switch'; Config = @{ mode = 'local' }; ExternalRelay = $true },
                 @{ Phase = 'direct'; Config = @{ mode = 'direct'; remoteUrl = "wss://127.0.0.1:$Port/state"; pairingToken = ('A' * 43) } },
                 @{ Phase = 'code'; Config = @{ mode = 'local' } },
                 @{ Phase = 'code-restart' },
@@ -568,8 +625,10 @@ if ($CheckConnectionUi) {
             Wait-FixtureGone
             $Log = Join-Path $env:TEMP ('imp-installed-' + [guid]::NewGuid() + '.log')
             $App = $null
+            $Relay = $null
             try {
-                Start-FixtureDesktop $Log ([ref]$App)
+                if ($Case.ExternalRelay) { $Relay = Start-ExternalRelay }
+                Start-FixtureDesktop $Log ([ref]$App) $null $Relay
                 try {
                     if ($Case.Phase -like 'code*') { $script:CodePhaseRan = $true }
                     Invoke-ConnectionUi $App $Case.Phase $Port
@@ -581,6 +640,11 @@ if ($CheckConnectionUi) {
                     continue
                 }
                 Assert-OwnedNode $Log
+                # Live connection changes never restart the desktop's own node.
+                Assert-SingleNode $Log
+                if ($Relay -and @(Get-NetTCPConnection -State Listen -LocalPort 8789 -ErrorAction SilentlyContinue).OwningProcess -notcontains $Relay.ListenerPid) {
+                    throw 'Switching connections stopped the external endpoint'
+                }
                 if ($Case.Phase -in 'managed', 'managed-restart') {
                     if (!(Select-String -Path $Log -Pattern '^imp: owned SSH pid=' -Quiet)) {
                         throw 'Saved Managed route did not start its owned SSH process'
@@ -613,6 +677,7 @@ if ($CheckConnectionUi) {
                 }
             } finally {
                 if ($App) { Stop-FixtureDesktop $App $Log }
+                if ($Relay) { Stop-ExternalRelay $Relay }
             }
             if (!$App.HasExited) { throw 'Installed desktop is still running after cleanup' }
         }

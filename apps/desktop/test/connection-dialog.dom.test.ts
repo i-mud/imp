@@ -227,7 +227,7 @@ describe('ConnectionDialog route editor', () => {
     );
     expect(document.querySelector('details')?.open).toBe(true);
     expect(document.activeElement).toBe(document.querySelector('input[name="client-location"]:checked'));
-    expect(button('Save').disabled).toBe(false);
+    expect(button('Save and connect').disabled).toBe(false);
     const labels = [...document.querySelectorAll('.choice small')].map((item) => item.textContent);
     expect(labels).toEqual(['Managed SSH', 'Direct WSS', 'External SSH']);
     await submit();
@@ -366,7 +366,7 @@ describe('ConnectionDialog route editor', () => {
     expect(onsave.mock.calls).toEqual([[update], [update]]);
     flushSync(() => settingsStore.set({ running: ALIAS, saved: SERVER_LOGIN, pendingRestart: true }));
     expect(document.querySelector('.saved-message')?.textContent?.trim()).toBe(
-      'Saved. Restart Imp to use this connection.',
+      'Saved, but not in use yet. Restart Imp to use this connection.',
     );
     const summaries = [...document.querySelectorAll('dl > div')];
     expect(summaries[0]?.querySelector('dt')?.textContent).toBe('In use');
@@ -650,7 +650,9 @@ describe('ConnectionDialog credential-discard interactions', () => {
     const { onsave } = await setup();
     await choose(mode);
     if (mode === 'managed') await fillServerLogin('reviewed-host');
-    await click(button('Save'));
+    // Server logins still switch on restart, so only the other routes offer to connect now.
+    const label = mode === 'managed' ? 'Save' : 'Save and connect';
+    await click(button(label));
 
     expect(onsave).not.toHaveBeenCalled();
     expect(warning()?.getAttribute('role')).toBe('alert');
@@ -658,7 +660,7 @@ describe('ConnectionDialog credential-discard interactions', () => {
     expect(message).toMatch(/locally stored.*Direct URL.*pairing token/);
     expect(message).toMatch(/Cancel.*saved configuration.*pending changes/);
     expect(message).toMatch(/token.*deliberately rotating.*server credential/);
-    expect(message).toMatch(/after restart/);
+    expect(message).not.toMatch(/restart/);
     expect(document.activeElement).toBe(button('Cancel'));
     const confirm = button('Remove credentials and save');
     expect(confirm.type).toBe('button');
@@ -669,10 +671,12 @@ describe('ConnectionDialog credential-discard interactions', () => {
       mode === 'managed' ? { mode, sshDestination: { host: 'reviewed-host', username: 'player' } } : { mode },
     );
     expect(warning()).toBeNull();
-    expect(document.querySelector('.saved-message')?.textContent).toContain('Connection settings saved.');
+    expect(document.querySelector('.saved-message')?.textContent).toContain(
+      'Saved. Imp is already using this connection.',
+    );
     await vi.waitFor(() => {
       flushSync();
-      expect(document.activeElement).toBe(button('Save'));
+      expect(document.activeElement).toBe(button(label));
     });
   });
 
@@ -1118,7 +1122,7 @@ describe('ConnectionDialog save focus', () => {
     const deferred = Promise.withResolvers<boolean>();
     await setup({ ...DIRECT, mode: 'external' }, vi.fn().mockReturnValue(deferred.promise));
     await choose('external');
-    const save = button('Save');
+    const save = button('Save and connect');
     save.focus();
     await click(save);
     expect(button('Saving…').disabled).toBe(true);
@@ -1131,7 +1135,7 @@ describe('ConnectionDialog save focus', () => {
 
     deferred.resolve(success);
     await vi.waitFor(() => {
-      expect(button('Save').disabled).toBe(false);
+      expect(button('Save and connect').disabled).toBe(false);
       expect(document.activeElement).toBe(
         focus === 'lost' ? save : focus === 'outside' ? outside : document.body,
       );

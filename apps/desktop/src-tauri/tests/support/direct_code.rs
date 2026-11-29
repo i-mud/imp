@@ -6,11 +6,14 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::managed_check::ManagedCheck;
 use crate::tunnel_config::{
     load, ConnectionConfigStore, ConnectionSettingsUpdate, LoadedConfig, RuntimeConnectionMode,
+    SaveOutcome, TunnelMode,
 };
 
 fn check(condition: bool, category: &str) {
@@ -20,61 +23,109 @@ fn check(condition: bool, category: &str) {
     }
 }
 
-/// Starts unconfigured, saves, and reports the startup runtime, which must not change before a restart.
-fn save(path: &Path, endpoint: &str, by_code: bool) {
+fn stdin_lines() -> Vec<String> {
     let mut input = String::new();
     check(std::io::stdin().read_to_string(&mut input).is_ok(), "stdin");
-    let lines: Vec<&str> = input.lines().collect();
-    check(lines.len() == if by_code { 1 } else { 2 }, "stdin shape");
+    input.lines().map(str::to_owned).collect()
+}
 
-    let running = load(path);
-    check(
-        matches!(running, LoadedConfig::Unconfigured),
-        "not unconfigured at start",
-    );
-    let startup = running.runtime_connection_config();
-    let store = ConnectionConfigStore::new(path.to_path_buf(), running);
-
-    let update = if by_code {
-        json!({"mode": "direct", "connectionCode": lines[0]})
-    } else {
-        json!({"mode": "direct", "remoteUrl": lines[0], "pairingToken": lines[1]})
+/// One desktop lifetime: boots a page on the saved route, saves and connects the update read from stdin
+/// (a code, a URL and token, or `local`), then boots the replacement page. The retired page's replayed
+/// request and an equivalent save must not activate anything.
+fn switch(path: &Path, endpoint: &str) {
+    let lines = stdin_lines();
+    let update = match lines.as_slice() {
+        [local] if local == "local" => json!({"mode": "local"}),
+        [code] => json!({"mode": "direct", "connectionCode": code}),
+        [url, token] => json!({"mode": "direct", "remoteUrl": url, "pairingToken": token}),
+        _ => return check(false, "stdin shape"),
     };
     let update = serde_json::from_value::<ConnectionSettingsUpdate>(update);
     check(update.is_ok(), "update shape");
-    let saved = store.save(update.unwrap_or_else(|_| unreachable!()));
-    check(saved.is_ok(), "native save refused");
-    let saved = saved.unwrap_or_else(|_| unreachable!());
+    let update = update.unwrap_or_else(|_| unreachable!());
 
+    let running = load(path);
     check(
-        saved.pending_restart && saved.running.is_none(),
-        "save did not wait for restart",
+        matches!(&running, LoadedConfig::Unconfigured)
+            || matches!(&running, LoadedConfig::Configured(config) if config.mode == TunnelMode::Direct),
+        "unexpected starting route",
+    );
+    let store = ConnectionConfigStore::new(path.to_path_buf(), running);
+    let check_state = Arc::new(ManagedCheck::default());
+    let before = store.boot();
+    check(before.is_ok(), "first page boot");
+    let before = before.unwrap_or_else(|_| unreachable!());
+
+    let outcome = store.apply(
+        &check_state,
+        before.generation,
+        update.clone(),
+        true,
+        |_| {},
     );
     check(
-        saved
-            .saved
-            .is_some_and(|s| s.remote_url == endpoint && s.has_pairing_token),
-        "saved settings differ from the issued endpoint",
+        matches!(outcome, Ok(SaveOutcome::Activated { .. })),
+        "the replacement route was not activated",
     );
-    println!(
-        "E2E-RUNNING {}",
-        serde_json::to_string(&startup).unwrap_or_default()
+    check(
+        matches!(
+            store.apply(
+                &check_state,
+                before.generation,
+                update.clone(),
+                true,
+                |_| {}
+            ),
+            Ok(SaveOutcome::Stale)
+        ),
+        "the retired page could change settings",
     );
+    let after = store.boot();
+    check(after.is_ok(), "replacement page boot");
+    let after = after.unwrap_or_else(|_| unreachable!());
+    check(
+        after.generation > before.generation,
+        "page generation did not advance",
+    );
+    let expected = match after.config.mode {
+        RuntimeConnectionMode::Direct => after.config.state_url.as_deref() == Some(endpoint),
+        RuntimeConnectionMode::Local => {
+            after.config.state_url.is_none() && after.config.authentication_token.is_none()
+        }
+        _ => false,
+    };
+    check(
+        expected,
+        "the replacement page does not use the requested route",
+    );
+    check(
+        matches!(
+            store.apply(&check_state, after.generation, update, true, |_| {
+                panic!("equivalent route activated")
+            }),
+            Ok(SaveOutcome::Unchanged { .. })
+        ),
+        "an equivalent save was not unchanged",
+    );
+
+    for (label, page) in [("E2E-BEFORE", before), ("E2E-AFTER", after)] {
+        println!(
+            "{label} {}",
+            serde_json::to_string(&page.config).unwrap_or_default()
+        );
+    }
 }
 
 /// A new process stands for the restart: only the saved file decides the runtime transport. The runtime
 /// config is released only when it is exactly the endpoint argument and the token expected on stdin.
 fn restart(path: &Path, endpoint: &str) {
-    let mut expected = String::new();
-    check(
-        std::io::stdin().read_to_string(&mut expected).is_ok(),
-        "stdin",
-    );
+    let expected = stdin_lines();
+    check(expected.len() == 1, "stdin shape");
     let runtime = load(path).runtime_connection_config();
     check(
         matches!(runtime.mode, RuntimeConnectionMode::Direct)
             && runtime.state_url.as_deref() == Some(endpoint)
-            && runtime.authentication_token.as_deref() == Some(expected.trim_end_matches('\n')),
+            && runtime.authentication_token.as_deref() == Some(expected[0].as_str()),
         "restarted runtime differs from the expected endpoint and token",
     );
     println!(
@@ -87,8 +138,7 @@ pub fn run(args: &[OsString]) {
     check(args.len() == 3, "arguments");
     let (path, endpoint) = (Path::new(&args[1]), args[2].to_str().unwrap_or_default());
     match args[0].to_str().unwrap_or_default() {
-        "save-code" => save(path, endpoint, true),
-        "save-manual" => save(path, endpoint, false),
+        "switch" => switch(path, endpoint),
         "restart" => restart(path, endpoint),
         _ => check(false, "unknown phase"),
     }
