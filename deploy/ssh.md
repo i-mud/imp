@@ -6,11 +6,11 @@ interactive prompt. Both modes use the same server installation.
 
 ## Before you start
 
-- Follow the Linux [release-bundle installation](README.md#install-from-a-release-bundle)
-  as the user who runs TinyFugue and choose **SSH**. Install the
-  [Windows desktop](../docs/install-windows.md) if you haven't yet.
-  For the full setup through first game data, see the
-  [TinyFugue quick start](../docs/quickstart/tinyfugue-remote.md).
+- Install on the server as the user who runs TinyFugue and choose **SSH**.
+  The [TinyFugue quick start](../docs/quickstart/tinyfugue-remote.md) covers
+  downloading the bundle through checking live game data. Don't try the desktop
+  tunnel until the server relay is running; `--no-start` doesn't start it.
+  Install the [Windows desktop](../docs/install-windows.md) if needed.
 - Use the Windows OpenSSH **Client** from PowerShell on the same computer and
   Windows account that run Imp, not from WSL or from the server. Ask the server
   operator for the SSH hostname, login name, port, and host-key fingerprint.
@@ -203,8 +203,9 @@ In Imp, select **Set up connection** or open **Settings → Connection →
 Manage**. Choose **On another computer or server → Advanced → Use my own SSH
 tunnel**. Select **Save and connect** where offered. In v0.10.0, switching
 from Managed SSH to External still requires quitting and reopening Imp;
-in v0.11.0 it can apply live. If you only have **Save**, quit and reopen
-Imp to apply the saved settings. Imp never starts or stops your tunnel.
+from v0.11.0, it can apply live without a desktop restart. If you only have
+**Save**, quit and reopen Imp to apply the saved settings. Imp never starts
+or stops your tunnel.
 
 In [v0.5.4](../docs/install-windows.md#published-v054), an unchanged fresh
 install already uses **External**. If switching from another mode in that

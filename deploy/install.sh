@@ -77,7 +77,7 @@ while (($#)); do
   esac
 done
 
-[[ "$(id -u)" -ne 0 ]] || die "run this installer as the target user, not root"
+[[ "$(id -u)" -ne 0 ]] || die "run this as the user who runs TinyFugue, not root or sudo"
 [[ "$(uname -s)" == "Linux" ]] || die "this Imp server bundle supports Linux only"
 [[ "$(uname -m)" == "x86_64" ]] || die "this Imp server bundle supports x86_64 only"
 
@@ -102,10 +102,10 @@ VERSION="$(tr -d '\r\n' < "$VERSION_FILE")"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.-]+)?$ ]] ||
   die "invalid bundle version: $VERSION"
 
-printf 'Verifying Imp server bundle...\n'
+printf 'Imp server %s: verifying the release bundle...\n' "$VERSION"
 (
   cd "$BUNDLE_DIR"
-  sha256sum -c SHA256SUMS
+  sha256sum --quiet -c SHA256SUMS
 )
 
 "$BUNDLE_DIR/bin/imp-server" bundle-check "$BUNDLE_DIR"
@@ -155,11 +155,22 @@ if ((!EXISTING_INSTALL)) && command -v systemctl >/dev/null 2>&1; then
   done
 fi
 
+if ((EXISTING_INSTALL)); then
+  printf '\nExisting installation found. For a routine upgrade, keep your current desktop connection; no new pairing is needed.\n'
+elif ((SERVICE_STATE_UNKNOWN)); then
+  printf '\nCould not determine whether Imp services already exist.\n'
+else
+  printf '\nFresh installation for the current user. Run this from the account that runs TinyFugue.\n'
+fi
+
 if [[ -z "$CONNECTION" ]] && ((!EXISTING_INSTALL)); then
   if ((SERVICE_STATE_UNKNOWN)) || [[ ! -t 0 || ! -t 1 ]]; then
     die "specify --connection ssh|direct|none; a fresh connection mode cannot be chosen non-interactively or with unknown user-service state"
   fi
-  printf '\nHow will the Imp desktop connect?\n\n1. SSH\n2. Direct WSS\n3. Install only / configure later\n'
+  printf '\nHow will the Imp desktop connect?\n\n'
+  printf '1. SSH (use the server login you already have; no public Imp endpoint)\n'
+  printf '2. Direct WSS (requires a public hostname, network setup and sudo for the public edge)\n'
+  printf '3. Install only / configure later (do not set up Direct access)\n'
   read -r -p 'Choice [1-3]: ' choice || die "connection selection interrupted"
   case "$choice" in
     1) CONNECTION=ssh ;;
@@ -169,6 +180,11 @@ if [[ -z "$CONNECTION" ]] && ((!EXISTING_INSTALL)); then
   esac
 fi
 if [[ "$CONNECTION" == direct ]]; then
+  if [[ -e "$CONFIG_DIR/gateway.env" || -L "$CONFIG_DIR/gateway.env" ]]; then
+    printf '\nExisting Direct credential found. This run will not pair again or change its public hostname.\n'
+  else
+    printf '\nDirect setup needs a public DNS hostname you control and may ask for sudo.\n'
+  fi
   ((START_SERVICES)) || die "--connection direct cannot be combined with --no-start"
   if [[ -z "$PUBLIC_HOSTNAME" && -t 0 && -t 1 ]]; then
     read -r -p 'Public hostname: ' PUBLIC_HOSTNAME || die "hostname selection interrupted"
@@ -186,6 +202,7 @@ fi
 if [[ ! -e "$TF_STARTUP" && ! -L "$TF_STARTUP" ]] && ((!TF_STARTUP_EXPLICIT)); then
   if [[ -t 0 && -t 1 ]]; then
     printf '\nDefault TinyFugue startup file does not exist: %s\n' "$TF_STARTUP"
+    printf 'Check how you normally launch TinyFugue; if it uses -fFILE, enter that file.\n'
     read -r -p 'Enter an existing TinyFugue startup file: ' TF_STARTUP ||
       die "TinyFugue startup selection interrupted"
     case "$TF_STARTUP" in '~/'*) TF_STARTUP="$HOME/${TF_STARTUP:2}" ;; esac
@@ -196,6 +213,9 @@ fi
 [[ -f "$TF_STARTUP" ]] || die "TinyFugue startup must be an existing regular file: $TF_STARTUP"
 [[ -O "$TF_STARTUP" && -r "$TF_STARTUP" && -w "$TF_STARTUP" ]] ||
   die "TinyFugue startup must be owned by the current user, readable and writable: $TF_STARTUP"
+
+printf '\nTinyFugue startup file: %q\n' "$TF_STARTUP"
+printf 'Imp will check where its capture hook belongs. Only your normal TinyFugue launcher determines which file it actually loads.\n'
 
 LOAD_LINE='/load ~/.config/imp/capture.tf'
 TF_DIRECT_HOOKS=0
@@ -417,6 +437,7 @@ cleanup() {
   trap - EXIT
   trap '' INT TERM HUP PIPE
   restoration_failed=0
+  service_restoration_failed=0
 
   if ((status != 0)); then
     if ((EDGE_PENDING)); then
@@ -429,7 +450,8 @@ cleanup() {
        [[ -e "$CONFIG_DIR/gateway.env" || -L "$CONFIG_DIR/gateway.env" ]]; then
       printf 'error: Direct provisioning may have handed off a credential; local installation retained, public-edge recovery required\n' >&2 || true
       printf 'Inspect imp-direct-wss status and the public edge before retrying; do not rotate implicitly.\n' >&2 || true
-      rm -rf -- "$FILES_BACKUP_DIR"
+      rm -rf -- "$FILES_BACKUP_DIR" ||
+        printf 'warning: could not remove installer backups at %s\n' "$FILES_BACKUP_DIR" >&2 || true
       exit "$status"
     fi
     if ((CURRENT_SWITCHED)); then
@@ -467,57 +489,60 @@ cleanup() {
     if ((CURRENT_SWITCHED && START_SERVICES)); then
       printf 'Restoring previous Imp installation after failed activation...\n' >&2 || true
 
-      systemctl --user daemon-reload || true
+      systemctl --user daemon-reload || service_restoration_failed=1
       systemctl --user reset-failed \
         imp-relay.service \
         imp-feed.service \
         imp-gateway.service || true
 
       if ((RELAY_WAS_ENABLED)); then
-        systemctl --user enable imp-relay.service || true
+        systemctl --user enable imp-relay.service || service_restoration_failed=1
       else
-        systemctl --user disable imp-relay.service || true
+        systemctl --user disable imp-relay.service || service_restoration_failed=1
       fi
 
       if ((FEED_WAS_ENABLED)); then
-        systemctl --user enable imp-feed.service || true
+        systemctl --user enable imp-feed.service || service_restoration_failed=1
       else
-        systemctl --user disable imp-feed.service || true
+        systemctl --user disable imp-feed.service || service_restoration_failed=1
       fi
 
       if ((RELAY_WAS_ACTIVE)); then
-        systemctl --user restart imp-relay.service || true
+        systemctl --user restart imp-relay.service || service_restoration_failed=1
       else
-        systemctl --user stop imp-relay.service || true
+        systemctl --user stop imp-relay.service || service_restoration_failed=1
       fi
 
       if ((FEED_WAS_ACTIVE)); then
-        systemctl --user restart imp-feed.service || true
+        systemctl --user restart imp-feed.service || service_restoration_failed=1
       else
-        systemctl --user stop imp-feed.service || true
+        systemctl --user stop imp-feed.service || service_restoration_failed=1
       fi
 
       if ((GATEWAY_CONNECTION_CHANGED && !SSH_CONNECTION_COMMITTED)); then
         if ((GATEWAY_WAS_ENABLED)); then
-          systemctl --user enable imp-gateway.service || true
+          systemctl --user enable imp-gateway.service || service_restoration_failed=1
         else
-          systemctl --user disable imp-gateway.service || true
+          systemctl --user disable imp-gateway.service || service_restoration_failed=1
         fi
         if ((GATEWAY_WAS_ACTIVE)); then
-          systemctl --user restart imp-gateway.service || true
+          systemctl --user restart imp-gateway.service || service_restoration_failed=1
         else
-          systemctl --user stop imp-gateway.service || true
+          systemctl --user stop imp-gateway.service || service_restoration_failed=1
         fi
       elif ((GATEWAY_WAS_ACTIVE && !SSH_CONNECTION_COMMITTED)); then
-        systemctl --user restart imp-gateway.service || true
+        systemctl --user restart imp-gateway.service || service_restoration_failed=1
       fi
     fi
   fi
 
   if ((restoration_failed)); then
     printf 'error: filesystem restoration incomplete; rollback backups retained at %s\n' "$FILES_BACKUP_DIR" >&2 || true
+  elif ((service_restoration_failed)); then
+    printf 'error: could not confirm previous user-service state; check the units before retrying. Rollback backups retained at %s\n' "$FILES_BACKUP_DIR" >&2 || true
   elif [[ -d "$FILES_BACKUP_DIR" ]]; then
-    rm -rf -- "$FILES_BACKUP_DIR"
+    rm -rf -- "$FILES_BACKUP_DIR" ||
+      printf 'warning: could not remove installer backups at %s\n' "$FILES_BACKUP_DIR" >&2 || true
   fi
 
   exit "$status"
@@ -638,6 +663,21 @@ if ((START_SERVICES)); then
     systemctl --user is-active --quiet imp-gateway.service ||
       die "imp-gateway.service did not become active"
   fi
+
+  RELAY_HEALTH=unchecked
+  if command -v curl >/dev/null 2>&1; then
+    if relay_http="$(curl -q --noproxy '*' --max-time 2 --silent --output /dev/null \
+      --write-out '%{http_code}' http://127.0.0.1:8787/healthz)" && [[ "$relay_http" == 200 ]]; then
+      RELAY_HEALTH=answered
+    else
+      RELAY_HEALTH=unavailable
+    fi
+  fi
+
+  LINGER=unknown
+  if command -v loginctl >/dev/null 2>&1; then
+    LINGER="$(loginctl show-user "$TARGET_UID" -p Linger --value 2>/dev/null || true)"
+  fi
 fi
 
 if [[ "$CONNECTION" == ssh ]] && ((START_SERVICES)); then
@@ -645,6 +685,9 @@ if [[ "$CONNECTION" == ssh ]] && ((START_SERVICES)); then
   systemctl --user stop imp-gateway.service
   systemctl --user disable imp-gateway.service
   edge_hostname="$("$BUNDLE_DIR/bin/imp-server" direct-edge owned-hostname "$TARGET_UID")"
+  if [[ -n "$edge_hostname" ]]; then
+    printf 'Switching to SSH may ask for sudo to turn off the existing Imp public edge; its credential is kept.\n'
+  fi
   EDGE_PENDING=1
   "$BUNDLE_DIR/bin/imp-server" direct-edge disable "$TARGET_UID"
   # Defer interruptions through child-result reconciliation against durable owned state.
@@ -689,6 +732,7 @@ elif [[ "$CONNECTION" != ssh ]] && ((EXISTING_INSTALL)) &&
   edge_migration="$("$BUNDLE_DIR/bin/imp-server" direct-edge migration-needed "$TARGET_UID")"
   case "$edge_migration" in
     yes)
+      printf 'Updating the existing Direct edge policy may ask for sudo; its hostname, topology and credential are kept.\n'
       EDGE_PENDING=1
       "$BUNDLE_DIR/bin/imp-server" direct-edge migrate "$TARGET_UID"
       "$BUNDLE_DIR/bin/imp-server" direct-edge commit "$TARGET_UID"
@@ -700,18 +744,33 @@ elif [[ "$CONNECTION" != ssh ]] && ((EXISTING_INSTALL)) &&
 fi
 
 printf '\nImp server %s installed.\n' "$VERSION"
-printf 'Runtime: %s\n' "$CURRENT_LINK"
-printf 'Relay:   ws://127.0.0.1:8787\n'
-printf 'Adapter: TinyFugue\n'
-
+printf 'Installed files: server runtime, TinyFugue hook and user service units.\n'
 if ((START_SERVICES)); then
-  printf 'Services: imp-relay and imp-feed are enabled and active.\n'
+  printf 'Relay and TinyFugue feed: enabled for user startup; both checked active.\n'
+  if ((GATEWAY_WAS_ACTIVE)) && [[ "$CONNECTION" != ssh ]]; then
+    printf 'Direct gateway: checked active after restart.\n'
+  fi
+  case "$RELAY_HEALTH" in
+    answered) printf 'Local relay answered its health check.\n' ;;
+    unavailable)
+      printf 'warning: Local relay health check did not return HTTP 200; check imp-relay.service if the desktop cannot connect.\n'
+      ;;
+    unchecked) printf 'Local relay reachability was not checked (curl not installed).\n' ;;
+  esac
+  case "$LINGER" in
+    yes) ;;
+    no)
+      printf 'Keep Imp running after logout and reboot (optional): run loginctl enable-linger %s.\n' "$TARGET_UID"
+      printf 'If permission is denied, ask your server administrator.\n'
+      ;;
+    *) printf 'Could not check whether Imp will keep running after logout; see user lingering in the server deployment guide.\n' ;;
+  esac
 else
-  printf 'Services: installed but not started (--no-start).\n'
+  printf 'No user services were enabled, started, or restarted by this run (--no-start).\n'
+  printf 'This does not stop previously running services.\n'
 fi
 
-printf 'TinyFugue startup: %s\n' "$TF_STARTUP"
-printf 'TinyFugue integration: %s.\n' "$TF_STATUS"
+printf '\nTinyFugue hook: %s.\n' "$TF_STATUS"
 if ((TF_DIRECT_HOOKS || TF_NESTED_HOOKS || TF_UNCERTAIN)); then
   printf 'warning: TinyFugue load order not established; inspect startup commands and nested loads.\n'
 fi
@@ -728,50 +787,46 @@ fi
 if ((TF_LEGACY)); then
   printf 'Possible legacy world-list startup preserved: place the hook after legacy world definitions but before the first connection/login command, or convert world definitions to /addworld before using an early /load. Do not blindly prepend the hook.\n'
 fi
-printf 'Confirm your actual TinyFugue invocation (for example, tf -f FILE) loads this selected file and the hook before connection/login commands.\n'
-printf 'For the current TF session, manually run: %s\n' "$LOAD_LINE"
-printf 'A matching normalized checkpoint can recover prior authoritative identity without reconnecting; without that identity, recovery is not guaranteed.\n'
+printf 'Confirm your normal TinyFugue launcher loads %q and the hook before connection or login.\n' "$TF_STARTUP"
+printf 'If TinyFugue is already running, the installer did not reload it. See the TinyFugue guide for loading capture in that session.\n'
+printf 'Live TinyFugue data has not been verified. During play, check that the intended character and changing vitals appear in Imp.\n'
 
-if command -v loginctl >/dev/null 2>&1; then
-  LINGER="$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)"
-  if [[ "$LINGER" != "yes" ]]; then
-    printf '\nwarning: systemd user lingering is not enabled.\n' >&2
-    printf 'Enable lingering so Imp survives logout and reboot:\n' >&2
-    printf '  loginctl enable-linger %q\n' "$USER" >&2
-  fi
-fi
-
+printf '\n'
 case "$CONNECTION" in
   ssh)
     if ((!START_SERVICES)); then
-      printf '\nImp is installed and configured for SSH; services were not started.\n'
-      printf 'Existing gateway and public-edge state is preserved.\n'
-    else
-      printf '\nImp is ready for SSH connections.\n'
+      printf 'Existing gateway and public-edge state is preserved. Start the relay and feed before connecting if they are not already running.\n'
     fi
-    printf '\nIn Settings -> Connection choose:\n'
-    printf '  Managed SSH  - Imp manages the SSH tunnel\n  External SSH - you manage the SSH tunnel\n'
+    printf 'Desktop: Set up connection -> On another computer or server.\n'
+    printf 'SSH: Select Use my server login.\n'
+    printf 'Enter the address, username and optional port you use from this desktop, or an existing SSH alias.\n'
+    printf 'Use a trusted OpenSSH login that works without prompts. Select Check connection, then Save and connect.\n'
+    printf 'If you need SSH prompts or run your own tunnel, select Advanced -> Use my own SSH tunnel.\n'
     ;;
   direct)
     if ((DIRECT_HAS_CREDENTIAL)); then
-      printf '\nExisting Direct credential and public edge preserved; public authentication was not verified.\n'
-      printf 'No token was generated or rotated. Keep using the existing URL/token.\n'
-      printf 'For a deliberate new handoff, first configure/verify the public edge and ensure the gateway is active, then run:\n'
-      printf '  %q rotate --public-url %q\n' "$DIRECT_WSS_LINK" "wss://$PUBLIC_HOSTNAME/state"
-      printf 'For a router/NAT edge, add --verify-via-loopback to that command; leave the retained edge topology unchanged.\n'
+      printf 'Existing Direct credential kept; this run did not apply the requested hostname or change edge topology.\n'
+      printf 'No new code or token was issued; public authentication was not verified.\n'
+      printf 'Keep your working desktop settings. For recovery or deliberate rotation, see the Direct WSS guide.\n'
     else
-      printf '\nImp Direct WSS is ready.\n\nWSS URL:\n  wss://%s/state\n\n' "$PUBLIC_HOSTNAME"
-      printf "The pairing token, and a connection code when the URL supports one, were displayed above by Imp's provisioning step.\n\n"
-      printf 'Desktop:\n  Settings -> Connection -> Direct\n\n'
-      printf 'Paste the connection code if shown, otherwise enter the WSS URL and pairing token; save, then restart Imp.\n'
+      printf 'Direct WSS: Public edge setup completed. See the provisioning verification result above.\n'
+      if ((BEHIND_NAT)); then
+        printf "Verify from outside your router's network before relying on this connection.\n"
+      fi
+      printf 'Desktop: Set up connection -> On another computer or server -> Use remote Imp credentials.\n'
+      printf 'Use the private connection code if shown above, or enter the state URL and pairing token manually.\n'
+      printf 'Review the endpoint, then select Save and connect. Never share the code or token.\n'
     fi
     ;;
   *)
     if ((EXISTING_INSTALL)); then
-      printf '\nExisting connection configuration preserved.\n'
+      printf 'Existing connection settings preserved. Keep your current desktop connection.\n'
+      if ((DIRECT_HAS_CREDENTIAL || GATEWAY_WAS_ENABLED || GATEWAY_WAS_ACTIVE)); then
+        printf 'No new code or token was issued; public authentication was not verified.\n'
+      fi
     else
-      printf '\nNo remote connection configured; Direct remains unconfigured.\n'
+      printf 'Install only: No Direct connection was configured.\n'
+      printf 'When ready, use the SSH desktop setup or follow the Direct WSS guide to configure a public endpoint explicitly.\n'
     fi
-    printf 'To configure later, rerun with --connection ssh or --connection direct --hostname HOST.\n'
     ;;
 esac

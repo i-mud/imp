@@ -45,6 +45,20 @@ DEV_PYTHON = sys.executable  # developer harness interpreter, never a target dep
 GUARD = SELF.with_name("exec-guard.py")
 EDGE_SRC = str(SELF.parents[1] / "services/relay/src")
 CADDY_LISTENER = 'tcp LISTEN 0 4096 *:{port} *:* users:(("caddy",pid=4242,fd=7))'
+INSTALLED = re.compile(r"(?m)^Imp server .+ installed\.$")
+SSH_SELECTED = "SSH: Select Use my server login."
+DIRECT_COMPLETED = "Direct WSS: Public edge setup completed."
+PRESERVED = "Existing connection settings preserved."
+NO_HANDOFF = "No new code or token was issued; public authentication was not verified."
+NO_START = "No user services were enabled, started, or restarted by this run (--no-start)."
+SERVICES_ACTIVE = "Relay and TinyFugue feed: enabled for user startup; both checked active."
+GATEWAY_ACTIVE = "Direct gateway: checked active after restart."
+RELAY_HEALTHY = "Local relay answered its health check."
+RELAY_WARNING = "Local relay health check did not return HTTP 200"
+HEALTH_PROBE = "-q --noproxy * --max-time 2 --silent --output /dev/null --write-out %{http_code} http://127.0.0.1:8787/healthz"
+PUBLIC_VERIFIED = "Public WSS endpoint: verified."
+LOCAL_EDGE_VERIFIED = "Public WSS endpoint: verified via the local edge (not from outside the router)."
+NAT_FOLLOWUP = "Verify from outside your router's network before relying on this connection."
 
 
 def die(message):
@@ -55,8 +69,23 @@ def die(message):
 def check(condition, message, result=None):
     if not condition:
         if result is not None:
-            print(result.out, file=sys.stderr)
+            print(re.sub(
+                r"(?m)(PAIRING-TOKEN:|^Pairing token:[ \t]*|^Direct WSS pairing token [^\n]*:\n)\S+"
+                r"|\bimp1\.[A-Za-z0-9_.-]+",
+                lambda match: (match[1] or "") + "[redacted]",
+                result.out,
+            ), file=sys.stderr)
         die(message)
+
+
+def check_receipt(result, *texts):
+    check(result.rc == 0 and INSTALLED.search(result.out), "missing installation receipt", result)
+    for text in texts:
+        check(text in result.out, f"missing onboarding output: {text}", result)
+
+
+def claims_completion(result):
+    return INSTALLED.search(result.out) or DIRECT_COMPLETED in result.out or SSH_SELECTED in result.out
 
 
 def installer_transaction(site, commands, result):
@@ -107,7 +136,8 @@ case $op in
     done ;;
   disable) for name; do rm -f "$units/enabled-$name"; done ;;
   start | restart)
-    if [ "$op" = restart ] && [ "${IMP_TEST_FAIL_RESTART-}" = "$unit" ] && [ ! -e "$units/failed-once" ]; then
+    if [ "$op" = restart ] && [ "${IMP_TEST_FAIL_RESTART-}" = "$unit" ] &&
+       { [ ! -e "$units/failed-once" ] || [ "${IMP_TEST_FAIL_RESTORE_RESTART-}" = yes ]; }; then
       : > "$units/failed-once"
       rm -f "$units/active-$unit"
       if [ -e "$units/active-$unit" ]; then seen=active; else seen=inactive; fi
@@ -120,6 +150,11 @@ esac
 if [ "$op" = restart ] && [ "$unit" = imp-feed.service ] && [ "${IMP_TEST_SIGNAL_PHASE-}" = feed ]; then
   kill -s "${IMP_TEST_SIGNAL#SIG}" "$PPID"
 fi
+"""
+
+CURL = """#!/bin/sh
+printf '%s\\n' "$*" >> "$IMP_TEST_CURL_LOG"
+printf '%s' "${IMP_TEST_HTTP_STATUS-200}"
 """
 
 PYTHON_GUARD = """#!/bin/sh
@@ -171,6 +206,9 @@ if marker.exists() and json.loads(marker.read_text()).get("behind_nat", False):
 if sys.argv[1:] != expected:
     print("public verification does not match the owned edge topology", file=sys.stderr)
     sys.exit(1)
+if os.environ.get("IMP_TEST_PROVISION") == "existing_at_handoff":
+    config.write_text("IMP_GATEWAY_TOKEN_SHA256=" + hashlib.sha256(b"race-fixture").hexdigest() + "\\n")
+    config.chmod(0o600)
 if config.exists():
     print("Direct WSS is already configured; no changes made.")
     sys.exit(0)
@@ -192,6 +230,9 @@ if os.environ.get("IMP_TEST_PROVISION") == "fail_after_replacement":
     subprocess.run(["systemctl", "--user", "disable", "imp-gateway.service"], check=True)
     print("handled provisioning failure; previous state restored", file=sys.stderr)
     sys.exit(1)
+print("Public WSS endpoint: verified via the local edge (not from outside the router)."
+      if "--verify-via-loopback" in sys.argv else "Public WSS endpoint: verified.")
+print("Public state URL: " + sys.argv[3])
 print("PAIRING-TOKEN:" + token, flush=True)
 if os.environ.get("IMP_TEST_SIGNAL_PHASE") == "handoff":
     os.kill(os.getppid(), getattr(signal, os.environ["IMP_TEST_SIGNAL"]))
@@ -594,6 +635,7 @@ class Site:
         self.state = self.root / "edge-state.json"
         self.events = self.root / "events.log"
         self.wss_log = self.root / "wss.log"
+        self.curl_log = self.root / "curl.log"
         self.home.mkdir(parents=True)
         (self.home / ".tfrc").write_text("/load ~/.config/imp/capture.tf\n")
         self.units.mkdir()
@@ -615,6 +657,7 @@ class Site:
             IMP_TEST_EDGE_ROOT=str(self.edge_root),
             IMP_TEST_EVENTS=str(self.events),
             IMP_TEST_WSS_LOG=str(self.wss_log),
+            IMP_TEST_CURL_LOG=str(self.curl_log),
         )
         env.update(extra or {})
         return env
@@ -686,6 +729,7 @@ class Site:
         self.config().unlink(missing_ok=True)
         self.set_gateway(*gateway)
         (self.units / "calls.log").unlink(missing_ok=True)
+        self.curl_log.unlink(missing_ok=True)
         self.clean_edge()
         self.events.write_text("")
         self.wss_log.write_text("")
@@ -710,7 +754,7 @@ class Site:
     def guarded(self, command, *bundles):
         """Shipping installed process tree under the Landlock EXECUTE guard (developer Python stays outside)."""
         shims = self.root.parent / "shims"
-        allow = (*bundles, self.home, shims / "systemctl", shims / "cp")  # never the python/pip stubs beside them
+        allow = (*bundles, self.home, shims / "systemctl", shims / "cp", shims / "curl")
         return [DEV_PYTHON, str(GUARD), *(a for d in allow for a in ("--allow", str(d))), "--", *map(str, command)]
 
     def drive(self, *args):
@@ -1218,10 +1262,10 @@ def startup_cases(work, bundle, *, guarded=True):
         return st.st_uid, st.st_gid, st.st_mode
 
     def completed(result, path, status):
-        check(result.rc == 0, "startup install failed", result)
-        for text in (str(path), status, "tf -f FILE", "current TF session",
-                     "matching normalized checkpoint", "without that identity"):
-            check(text in result.out, f"missing onboarding output: {text}", result)
+        startup_display = str(path).replace(" ", "\\ ")
+        check_receipt(result, f"TinyFugue startup file: {startup_display}", f"TinyFugue hook: {status}",
+                      "Confirm your normal TinyFugue launcher loads", "the installer did not reload it",
+                      "Live TinyFugue data has not been verified.")
         check("integration: configured" not in result.out, "unqualified configured claim", result)
 
     for original in (b"/connect game.example 1234\n/echo retained\n",
@@ -1236,6 +1280,9 @@ def startup_cases(work, bundle, *, guarded=True):
         before = metadata(path)
         result = install(s, "--no-start")
         completed(result, path, "inserted before original startup commands")
+        check(NO_START in result.out and not s.curl_log.exists()
+              and RELAY_HEALTHY not in result.out and RELAY_WARNING not in result.out,
+              "fresh --no-start ran or claimed a health check", result)
         newline = b"\r\n" if original.startswith(b"/connect game.example 1234\r\n") else b"\n"
         expected = hook + newline + original
         check(path.read_bytes() == expected and metadata(path) == before, "prepend lost bytes or metadata", result)
@@ -1270,6 +1317,10 @@ def startup_cases(work, bundle, *, guarded=True):
     completed(result, custom, "inserted before original startup commands")
     check(default.read_bytes() == untouched and custom.read_bytes() == hook + b"\n/connect retained\n",
           "explicit startup override changed wrong file", result)
+    result = install(s, "--no-start", "--tf-startup", str(custom))
+    completed(result, custom, "already exact")
+    check(default.read_bytes() == untouched and len(list(s.home.glob("explicit startup.tf.imp-backup.*"))) == 1,
+          "upgrade changed the default startup or added a duplicate backup", result)
 
     for kind in ("missing-default", "missing-explicit", "directory", "dangling", "fifo", "readonly"):
         s = site()
@@ -1302,7 +1353,15 @@ def startup_cases(work, bundle, *, guarded=True):
         path = s.home / ".tfrc"
         path.write_bytes(original)
         result = install(s, "--no-start", "--tf-startup", str(path))
-        completed(result, path, "load order not established")
+        if original.startswith(b"\xef\xbb\xbf"):
+            status = "load order not established; manual integration required"
+        elif original.startswith(b"  \t"):
+            status = "existing hook preserved; no duplicate added"
+        else:
+            status = "already exact"
+        completed(result, path, status)
+        check("warning: TinyFugue load order not established" in result.out,
+              "existing hook or BOM lost load-order warning", result)
         check(path.read_bytes() == original and not list(s.home.glob(".tfrc.imp-backup.*")),
               "existing hook or BOM file rewritten", result)
         if original.count(hook) > 1:
@@ -1327,7 +1386,7 @@ def startup_cases(work, bundle, *, guarded=True):
         path = s.home / ".tfrc"
         path.write_bytes(original)
         result = install(s, "--no-start")
-        completed(result, path, "load order not established")
+        completed(result, path, "load order not established; manual integration required")
         check(path.read_bytes() == original and not list(s.home.glob(".tfrc.imp-backup.*")),
               "legacy, indented comment, or computed startup content rewritten", result)
         check("No new hook inserted" in result.out and "Manually arrange" in result.out,
@@ -1371,7 +1430,11 @@ def startup_cases(work, bundle, *, guarded=True):
         original = f"/load {include}\n/connect retained\n".encode()
         path.write_bytes(original)
         result = install(s, "--no-start")
-        completed(result, path, "load order not established")
+        status = ("load order not established; manual integration required" if prefix in ("relative", "deeper")
+                  else "nested hook preserved; no duplicate added")
+        completed(result, path, status)
+        check("warning: TinyFugue load order not established" in result.out,
+              "nested startup lost load-order warning", result)
         check(path.read_bytes() == original, "nested integration rewritten or duplicated", result)
         if prefix in ("relative", "deeper"):
             check("No new hook inserted" in result.out and "Manually arrange" in result.out,
@@ -1389,8 +1452,32 @@ def startup_cases(work, bundle, *, guarded=True):
     before = metadata(path)
     result = install(s, extra={"IMP_TEST_FAIL_RESTART": "imp-feed.service"})
     check(result.rc != 0 and (s.units / "failed-once").exists(), "post-mutation failure not reached", result)
+    check(not claims_completion(result), "startup rollback printed an installation receipt", result)
     check(path.read_bytes() == original and metadata(path) == before, "startup rollback lost bytes or metadata", result)
     check(not list(s.home.glob(".tfrc.imp-backup.*")), "rollback stranded startup backup", result)
+
+    s = site()
+    check_receipt(install(s), SERVICES_ACTIVE)
+    path = s.home / ".tfrc"
+    path.write_bytes(original)
+    snap = s.snapshot()
+    result = install(s, extra={"IMP_TEST_FAIL_RESTART": "imp-feed.service",
+                               "IMP_TEST_FAIL_RESTORE_RESTART": "yes"})
+    check(
+        result.rc != 0 and not claims_completion(result)
+        and (s.units / "failure-record").read_text().splitlines() == ["imp-feed.service inactive"] * 2
+        and (s.units / "enabled-imp-feed.service").is_file()
+        and not (s.units / "active-imp-feed.service").exists(),
+        "activation/rollback failure did not leave the already-enabled feed stopped", result,
+    )
+    backups = list((s.home / ".local/share/imp").glob(".install-backup.*"))
+    check(
+        len(backups) == 1 and (backups[0] / "capture.tf").read_bytes() == snap["files"][str(s.home / ".config/imp/capture.tf")]
+        and s.snapshot()["files"] == snap["files"] and s.snapshot()["link"] == snap["link"]
+        and "could not confirm previous user-service state; check the units before retrying." in result.out
+        and f"Rollback backups retained at {backups[0]}" in result.out,
+        "failed service restoration lost files/backups or did not name the recovery location", result,
+    )
     print("TinyFugue startup onboarding: PASS")
 
 
@@ -1400,6 +1487,7 @@ def installer_shims(work):
     for name, text in (
         ("systemctl", SYSTEMCTL),
         ("cp", CP_SHIM),
+        ("curl", CURL),
         *((n, PYTHON_GUARD) for n in ("python", "python3", "python3.12", "pip", "pip3")),
     ):
         (shims / name).write_text(text)
@@ -1453,7 +1541,7 @@ def run_all(work, shipping, next_shipping):
 
     def refuses(site, result, snap, why):
         check(result.rc != 0, f"{why}: installer unexpectedly succeeded", result)
-        check("Imp Direct WSS is ready" not in result.out, f"{why}: printed success", result)
+        check(not claims_completion(result), f"{why}: printed success", result)
         check(not site.wss_calls(), f"{why}: credential provisioning ran", result)
         check(site.snapshot() == snap, f"{why}: installer state changed", result)
 
@@ -1526,7 +1614,8 @@ def run_all(work, shipping, next_shipping):
     for label, args, tty, message in cases:
         site = Site(work, "reject")
         result = site.install(bundle, args, tty=tty)
-        check(result.rc != 0 and message in result.out, f"{label}: not rejected with '{message}'", result)
+        check(result.rc != 0 and message in result.out and not claims_completion(result),
+              f"{label}: not rejected with '{message}'", result)
         check(site.pristine(), f"{label}: mutated HOME", result)
         check(
             not any(e.startswith(("edge enable", "wss")) for e in site.events_list()),
@@ -1553,7 +1642,7 @@ def run_all(work, shipping, next_shipping):
     site = Site(work, "choice")
     result = site.install(bundle, [], tty=True, keys="9\n")
     check(
-        result.rc != 0 and "How will the Imp desktop connect?" in result.out,
+        result.rc != 0 and "Choice [1-3]" in result.out,
         "interactive prompt missing/accepted bad choice",
         result,
     )
@@ -1584,7 +1673,7 @@ def run_all(work, shipping, next_shipping):
             f"{name}: preflight changed files, credentials, services, or public edge",
             result,
         )
-        check("Imp Direct WSS is ready" not in result.out, f"{name}: claimed readiness", result)
+        check(not claims_completion(result), f"{name}: claimed readiness", result)
         if not offer:
             check("--behind-nat" not in result.out and "1. Yes" not in result.out,
                   f"{name}: suggested NAT after rejection", result)
@@ -1657,7 +1746,7 @@ def run_all(work, shipping, next_shipping):
     site = Site(work, "dns")
     site.set_edge(dns={HOST: [WRONG]})
     result = site.install(bundle, [], tty=True, keys=f"2\n{HOST}\n\n")
-    check(result.rc != 0 and "router/NAT" in result.out and site.pristine(),
+    check(result.rc != 0 and "Public hostname:" in result.out and "router/NAT" in result.out and site.pristine(),
           "interactive hostname selection skipped NAT authorization", result)
     for addresses in ([WRONG, GLOBAL], [WRONG, "2606:2800:220:1::1"], ["100.64.1.2"]):
         site.set_edge(dns={HOST: addresses})
@@ -1668,15 +1757,16 @@ def run_all(work, shipping, next_shipping):
               f"invalid explicit NAT DNS mutated installation: {addresses}", result)
     shutil.rmtree(site.root)
 
-    print("=== fresh interactive SSH (builds the runtime) ===")
+    print("=== fresh SSH: interactive selection, noninteractive explicit mode, local health ===")
     site = Site(work, "fresh-ssh")
     result = site.install(bundle, [], tty=True, keys="1\n")
-    check(
-        result.rc == 0 and "Imp is ready for SSH connections" in result.out,
-        "interactive SSH install failed",
-        result,
+    check_receipt(
+        result, "Choice [1-3]", SSH_SELECTED, "Set up connection", "On another computer or server",
+        "Use my own SSH tunnel", "Advanced", "Check connection", "Save and connect",
+        SERVICES_ACTIVE, RELAY_HEALTHY, "Live TinyFugue data has not been verified.",
     )
-    check("Managed SSH" in result.out and "External SSH" in result.out, "SSH instructions missing", result)
+    check(site.curl_log.read_text().splitlines() == [HEALTH_PROBE] and RELAY_WARNING not in result.out,
+          "successful local probe was not bounded and loopback-only", result)
     check(
         not site.config().exists() and site.gateway_state() == (False, False),
         "fresh SSH touched Direct state",
@@ -1686,6 +1776,16 @@ def run_all(work, shipping, next_shipping):
         site.marker() is None and not any(e.startswith(("edge enable", "wss")) for e in site.events_list()),
         "fresh SSH created public edge",
     )
+    shutil.rmtree(site.root)
+    site = Site(work, "fresh-ssh-explicit")
+    result = site.install(shipping, ["--connection", "ssh"], guarded=True,
+                          extra={"IMP_TEST_HTTP_STATUS": "503"})
+    check_receipt(result, SSH_SELECTED, SERVICES_ACTIVE, RELAY_WARNING,
+                  "Live TinyFugue data has not been verified.")
+    check(site.curl_log.read_text().splitlines() == [HEALTH_PROBE]
+          and RELAY_HEALTHY not in result.out and "Choice [1-3]" not in result.out
+          and not site.config().exists() and site.gateway_state() == (False, False),
+          "explicit SSH prompted, misreported the health warning, or changed Direct state", result)
     shutil.rmtree(site.root)
 
     print("=== no mode on an install detected only by user-manager state (builds the runtime) ===")
@@ -1697,6 +1797,8 @@ def run_all(work, shipping, next_shipping):
         "manager-state-only install treated as fresh",
         result,
     )
+    check_receipt(result, PRESERVED, SERVICES_ACTIVE)
+    check(GATEWAY_ACTIVE not in result.out, "enabled but inactive gateway was described as active", result)
     check(
         site.gateway_state() == (True, False) and not site.config().exists(),
         "manager-state install changed gateway/credentials",
@@ -1707,8 +1809,9 @@ def run_all(work, shipping, next_shipping):
 
     print("=== baseline existing installation ===")
     site = Site(work, "base")
-    result = site.install(bundle, ["--connection", "none"])
-    check(result.rc == 0 and site.pristine() is False, "baseline none install failed", result)
+    result = site.install(bundle, [], tty=True, keys="3\n")
+    check_receipt(result, "Choice [1-3]", "Install only: No Direct connection was configured.", SERVICES_ACTIVE)
+    check(not site.pristine(), "baseline install-only did not install", result)
     check(
         site.gateway_state() == (False, False) and not site.config().exists(),
         "fresh none configured Direct",
@@ -1748,7 +1851,8 @@ def run_all(work, shipping, next_shipping):
         site.reset()
         site.set_edge(dns={HOST: [WRONG]}, **updates)
         result = direct(behind_nat=authorized, keys="" if authorized else "1\n")
-        check(result.rc == 0 and "Imp Direct WSS is ready." in result.out, "NAT Direct failed", result)
+        check_receipt(result, DIRECT_COMPLETED, LOCAL_EDGE_VERIFIED, NAT_FOLLOWUP)
+        check(PUBLIC_VERIFIED not in result.out, "NAT setup claimed verification from outside the router", result)
         check(
             ("router/NAT" in result.out) == (not authorized),
             "explicit NAT prompted or interactive mismatch skipped authorization",
@@ -1798,6 +1902,11 @@ def run_all(work, shipping, next_shipping):
             site.wss_log.write_text("")
             result = site.install(bundle, args)
             check(result.rc == 0 and site.snapshot() == snap, "NAT upgrade changed identity/gateway", result)
+            check_receipt(result, NO_HANDOFF, GATEWAY_ACTIVE)
+            if "direct" not in args:
+                check_receipt(result, PRESERVED)
+            check(DIRECT_COMPLETED not in result.out and "PAIRING-TOKEN:" not in result.out
+                  and LOCAL_EDGE_VERIFIED not in result.out, "NAT upgrade reported a new verified handoff", result)
             check(
                 edge_state
                 == (site.marker(), site.unit_state(), (site.edge_root / "etc/imp/Caddyfile").read_text())
@@ -1896,7 +2005,7 @@ def run_all(work, shipping, next_shipping):
         check(result.rc == 0, f"v{version} {mode} {gateway} migration failed", result)
         check(
             site.snapshot() == snap and not site.wss_calls()
-            and "How will the Imp desktop connect?" not in result.out
+            and "Choice [1-3]" not in result.out
             and "PAIRING-TOKEN:" not in result.out,
             "migration changed identity/runtime or provisioned/prompted",
             result,
@@ -1943,7 +2052,7 @@ def run_all(work, shipping, next_shipping):
         edge_tree, credential = home_tree(site.edge_root), site.config().read_bytes()
         result = site.install(bundle, ["--connection", "ssh"])
         check(
-            result.rc == 0 and "ready for SSH" in result.out
+            result.rc == 0 and SSH_SELECTED in result.out
             and site.gateway_state() == site.unit_state() == (False, False),
             f"v{version} SSH did not disable the gateway and owned legacy edge",
             result,
@@ -1961,6 +2070,7 @@ def run_all(work, shipping, next_shipping):
             (site.units / "calls.log").unlink(missing_ok=True)
             snap, tree, edge_state = site.snapshot(), home_tree(site.home), site.edge()
             result = site.install(bundle, args)
+            check_receipt(result, PRESERVED, NO_HANDOFF)
             check(
                 result.rc == 0 and site.snapshot() == snap and home_tree(site.home) == tree
                 and site.gateway_state() == site.unit_state() == (False, False)
@@ -1972,11 +2082,12 @@ def run_all(work, shipping, next_shipping):
                 home_tree(site.edge_root) == edge_tree and site.edge() == edge_state
                 and site.marker()["version"] == version and not site.events_list()
                 and not site.wss_calls() and "PAIRING-TOKEN:" not in result.out
-                and "How will the Imp desktop connect?" not in result.out,
+                and "Choice [1-3]" not in result.out,
                 f"v{version} former Direct {args} queried/migrated the edge or needed sudo",
                 result,
             )
             if "--no-start" in args:
+                check_receipt(result, NO_START)
                 check(
                     all(
                         call.split()[0] in ("is-enabled", "is-active", "show")
@@ -1994,7 +2105,7 @@ def run_all(work, shipping, next_shipping):
             and site.gateway_state() == site.unit_state() == (False, False)
             and site.edge()["sudo_calls"] > sudo_before and not site.wss_calls()
             and "PAIRING-TOKEN:" not in result.out
-            and "How will the Imp desktop connect?" not in result.out,
+            and "Choice [1-3]" not in result.out and NO_HANDOFF in result.out,
             f"v{version} explicit Direct reentry provisioned/enabled or failed to migrate",
             result,
         )
@@ -2117,7 +2228,7 @@ def run_all(work, shipping, next_shipping):
         result = direct(behind_nat=version == 2, extra=extra)
         handed_off = phase in ("commit", "handoff")
         check(
-            result.rc != 0 and "Imp Direct WSS is ready" not in result.out
+            result.rc != 0 and not claims_completion(result)
             and home_tree(site.edge_root) == edge_tree and site.marker()["version"] == version
             and site.marker()["pending"] is None and site.unit_state() == (False, False),
             f"v{version} {phase}: failure did not restore exact legacy files and close the edge",
@@ -2258,6 +2369,9 @@ def run_all(work, shipping, next_shipping):
         snap, edge_tree = site.snapshot(), home_tree(site.edge_root)
         sudo_before = site.edge()["sudo_calls"]
         result = site.install(bundle, ["--no-start"])
+        check_receipt(result, PRESERVED, NO_HANDOFF, NO_START)
+        check(not site.curl_log.exists() and RELAY_HEALTHY not in result.out and RELAY_WARNING not in result.out
+              and GATEWAY_ACTIVE not in result.out, "--no-start probed or claimed a service check", result)
         check(
             result.rc == 0 and site.snapshot() == snap and site.gateway_state() == gateway
             and site.unit_state() == gateway and site.edge()["sudo_calls"] > sudo_before
@@ -2364,7 +2478,7 @@ def run_all(work, shipping, next_shipping):
     site.drive("commit", str(uid))
     before = site.config().read_bytes()
     result = site.install(bundle, ["--connection", "ssh"])
-    check(result.rc == 0 and "ready for SSH" in result.out, "explicit ssh failed", result)
+    check_receipt(result, SSH_SELECTED)
     check(site.gateway_state() == (False, False), "ssh left the gateway enabled or active", result)
     check(site.config().read_bytes() == before, "ssh changed gateway credentials", result)
     check(site.unit_state() == (False, False), "ssh left the owned edge enabled/active", result)
@@ -2378,10 +2492,16 @@ def run_all(work, shipping, next_shipping):
     site.drive("enable", HOST, str(uid))
     site.drive("commit", str(uid))
     snap_edge = (site.unit_state(), site.marker())
+    snap = site.snapshot()
     result = site.install(bundle, ["--connection", "ssh", "--no-start"])
+    check_receipt(result, SSH_SELECTED, NO_START, "This does not stop previously running services.")
+    check(not site.curl_log.exists() and GATEWAY_ACTIVE not in result.out,
+          "ssh --no-start probed relay or misreported the existing gateway", result)
     check(
-        result.rc == 0 and site.gateway_state() == (True, True),
-        "ssh --no-start changed gateway state",
+        site.snapshot() == snap
+        and all(call.split()[0] in ("is-enabled", "is-active", "show")
+                for call in (site.units / "calls.log").read_text().splitlines()),
+        "ssh --no-start changed user services or credentials",
         result,
     )
     check(snap_edge == (site.unit_state(), site.marker()), "ssh --no-start changed the edge", result)
@@ -2432,13 +2552,10 @@ def run_all(work, shipping, next_shipping):
             site.config().symlink_to(site.home / "missing-credential")
         snap = site.snapshot()
         result = direct()
-        check(result.rc == 0, f"existing credential ({kind}) run failed", result)
-        check(
-            "not verified" in result.out and "rotate --public-url" in result.out,
-            "existing credential continuation missing",
-            result,
-        )
-        check("Imp Direct WSS is ready" not in result.out, "existing credential claimed readiness", result)
+        check_receipt(result, NO_HANDOFF, "this run did not apply the requested hostname",
+                      "For recovery or deliberate rotation, see the Direct WSS guide.")
+        check(DIRECT_COMPLETED not in result.out and PUBLIC_VERIFIED not in result.out
+              and "PAIRING-TOKEN:" not in result.out, "existing credential claimed verification or handoff", result)
         check(
             not site.wss_calls() and site.snapshot() == snap,
             f"existing credential ({kind}) was modified or provisioned",
@@ -2461,12 +2578,12 @@ def run_all(work, shipping, next_shipping):
           "matching dual-stack Direct was rejected or selected NAT", result)
     site.reset()
     result = direct()
-    check(result.rc == 0 and "Imp Direct WSS is ready." in result.out, "Direct install failed", result)
-    check(
-        f"wss://{HOST}/state" in result.out and "Settings -> Connection -> Direct" in result.out,
-        "Direct completion text missing",
-        result,
+    check_receipt(
+        result, DIRECT_COMPLETED, PUBLIC_VERIFIED, f"wss://{HOST}/state", "Use remote Imp credentials",
+        "Use the private connection code if shown above, or enter the state URL and pairing token manually.",
+        "Save and connect",
     )
+    check(NAT_FOLLOWUP not in result.out, "directly-addressed install got NAT-specific instructions", result)
     events = [e.split(" rc=")[0] for e in site.events_list()]
     expected = [
         "edge hostname " + HOST,
@@ -2536,13 +2653,23 @@ def run_all(work, shipping, next_shipping):
         "router/NAT" not in result.out, "directly-addressed install asked an unnecessary NAT question", result
     )
 
+    print("=== Direct setup can succeed without issuing a new credential ===")
+    site.reset()
+    result = direct(extra={"IMP_TEST_PROVISION": "existing_at_handoff"})
+    check_receipt(result, DIRECT_COMPLETED, "Direct WSS is already configured; no changes made.",
+                  "Use the private connection code if shown above, or enter the state URL and pairing token manually.")
+    check("PAIRING-TOKEN:" not in result.out and PUBLIC_VERIFIED not in result.out
+          and "token-generated" not in site.events_list()
+          and site.marker()["pending"] is None and site.unit_state() == (True, True),
+          "helper no-change outcome was described as a new verified credential or not committed", result)
+
     print("=== unchanged owned edge is reused; hostname change and no-credential repeat are safe ===")
     site.set_gateway()
     site.config().unlink()
     edge_before = site.edge()["calls"].count("apt-get install -y --no-install-recommends caddy")
     site.events.write_text("")
     result = direct()
-    check(result.rc == 0 and "Imp Direct WSS is ready." in result.out, "owned edge reuse failed", result)
+    check_receipt(result, DIRECT_COMPLETED)
     check(
         site.edge()["calls"].count("apt-get install -y --no-install-recommends caddy") == edge_before,
         "package reinstalled for reused edge",
@@ -2659,7 +2786,7 @@ def run_all(work, shipping, next_shipping):
         site.set_edge(https={})
         retry = direct(behind_nat=behind_nat)
         check(
-            retry.rc == 0 and "Imp Direct WSS is ready." in retry.out and site.unit_state() == (True, True),
+            retry.rc == 0 and DIRECT_COMPLETED in retry.out and site.unit_state() == (True, True),
             f"{label}: safe retry failed",
             retry,
         )
@@ -2687,7 +2814,8 @@ def run_all(work, shipping, next_shipping):
             ["--connection", "ssh"],
             extra={"IMP_TEST_SIGNAL_PHASE": "commit", "IMP_TEST_SIGNAL": signame},
         )
-        check(result.rc == status, f"{signame}: SSH commit-return lost signal status", result)
+        check(result.rc == status and not claims_completion(result),
+              f"{signame}: SSH commit-return lost signal status or claimed success", result)
         check(
             site.gateway_state() == (False, False) and site.unit_state() == (False, False),
             f"{signame}: committed SSH transition restored only the Direct gateway",
@@ -2723,7 +2851,8 @@ def run_all(work, shipping, next_shipping):
                     "IMP_TEST_SIGNAL": signame,
                 },
             )
-            check(result.rc == status, f"{boundary}/{signame}: native child interruption lost", result)
+            check(result.rc == status and not claims_completion(result),
+                  f"{boundary}/{signame}: native child interruption lost or claimed success", result)
             expected = (False, False) if boundary == "after" else (True, True)
             check(
                 site.gateway_state() == expected and site.unit_state() == expected,
@@ -2780,7 +2909,8 @@ def run_all(work, shipping, next_shipping):
                 "IMP_TEST_RECONCILE_QUERY_RESULT": query_result,
             },
         )
-        check(result.rc == status, f"{signame}/{query_result}: repeated signal exit status lost", result)
+        check(result.rc == status and not claims_completion(result),
+              f"{signame}/{query_result}: repeated signal exit status lost or claimed success", result)
         check(query.with_suffix(".done").exists(), f"{signame}: second signal killed query child", result)
         proof = json.loads(query.with_suffix(".done").read_text())
         check(
@@ -2872,7 +3002,7 @@ def run_all(work, shipping, next_shipping):
         snap = site.snapshot()
         result = direct(extra={"IMP_TEST_PUBLICATION_SIGNAL": publication}, behind_nat=behind_nat)
         check(
-            result.rc != 0 and "PAIRING-TOKEN:" not in result.out,
+            result.rc != 0 and "PAIRING-TOKEN:" not in result.out and not claims_completion(result),
             f"{publication}: publication interruption reached credential handoff",
             result,
         )
@@ -2890,7 +3020,7 @@ def run_all(work, shipping, next_shipping):
         )
         retry = direct(behind_nat=behind_nat)
         check(
-            retry.rc == 0 and "Imp Direct WSS is ready" in retry.out,
+            retry.rc == 0 and DIRECT_COMPLETED in retry.out,
             f"{publication}: normal retry failed",
             retry,
         )
@@ -2919,7 +3049,8 @@ def run_all(work, shipping, next_shipping):
             else:
                 mode = "ssh" if phase == "disable" else "none"
                 result = site.install(bundle, ["--connection", mode], tty=True, extra=extra)
-            check(result.rc == 128 + signum, f"{phase}/{signum.name}: signal exit lost", result)
+            check(result.rc == 128 + signum and not claims_completion(result),
+                  f"{phase}/{signum.name}: signal exit lost or claimed success", result)
             check(site.snapshot() == snap, f"{phase}/{signum.name}: installer rollback incomplete", result)
             check(site.unit_state() == prior_edge, f"{phase}/{signum.name}: edge not restored", result)
             check("PAIRING-TOKEN:" not in result.out, f"{phase}/{signum.name}: token emitted", result)
@@ -2944,7 +3075,7 @@ def run_all(work, shipping, next_shipping):
             result,
         )
         check(
-            "Imp Direct WSS is ready" not in result.out and "may have handed off" in result.out,
+            not claims_completion(result) and "may have handed off" in result.out,
             f"{signum.name}: uncertain handoff recovery not reported",
             result,
         )
@@ -2980,7 +3111,7 @@ def run_all(work, shipping, next_shipping):
     snap = site.snapshot()
     result = direct(extra={"IMP_TEST_PROVISION": "fail"})
     check(
-        result.rc != 0 and "Imp Direct WSS is ready" not in result.out, "provision failure succeeded", result
+        result.rc != 0 and not claims_completion(result), "provision failure succeeded", result
     )
     check(
         len(site.wss_calls()) == 1 and site.wss_calls()[0]["edge_pending"] is not None,
@@ -3001,7 +3132,7 @@ def run_all(work, shipping, next_shipping):
     snap = site.snapshot()
     result = direct(extra={"IMP_TEST_PROVISION": "fail_after_replacement"})
     check(
-        result.rc != 0 and "PAIRING-TOKEN:" not in result.out,
+        result.rc != 0 and "PAIRING-TOKEN:" not in result.out and not claims_completion(result),
         "handled pre-handoff failure printed a token/succeeded",
         result,
     )
@@ -3014,7 +3145,7 @@ def run_all(work, shipping, next_shipping):
     site.set_edge(commit_fail=True)
     result = direct()
     check(
-        result.rc != 0 and "Imp Direct WSS is ready" not in result.out,
+        result.rc != 0 and not claims_completion(result),
         "commit failure claimed success",
         result,
     )
@@ -3039,7 +3170,7 @@ def run_all(work, shipping, next_shipping):
         expected_tree["etc/imp/direct-edge.json"] = state["replacement_marker"].encode()
         expected_tree["etc/imp/Caddyfile"] = state["replacement_caddyfile"].encode()
         check(
-            result.rc != 0 and "Imp Direct WSS is ready" not in result.out
+            result.rc != 0 and not claims_completion(result)
             and "edge commit rc=1" in site.events_list()
             and "edge rollback rc=1" in site.events_list()
             and "public-edge restoration failed" in result.out
@@ -3070,7 +3201,7 @@ def run_all(work, shipping, next_shipping):
         transaction = installer_transaction(site, ["enable", "commit", "rollback"], result)
         state, events, calls = site.edge(), site.events_list(), site.wss_calls()
         check(
-            result.rc != 0 and "Imp Direct WSS is ready" not in result.out
+            result.rc != 0 and not claims_completion(result)
             and "edge commit rc=1" in events and "edge rollback rc=0" in events
             and state["rollback_actor_rc"] == 0
             and events.index("token-generated") < events.index("manual rollback rc=0")
@@ -3112,7 +3243,7 @@ def run_all(work, shipping, next_shipping):
             site.set_edge(commit_fail=True)
         result = direct(behind_nat=True, extra={"IMP_TEST_PROVISION": phase} if phase != "commit" else None)
         check(
-            result.rc != 0 and "Imp Direct WSS is ready" not in result.out,
+            result.rc != 0 and not claims_completion(result),
             f"NAT {phase}: claimed success",
             result,
         )

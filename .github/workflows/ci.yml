@@ -53,6 +53,9 @@ jobs:
       - run: uv sync --locked --project integrations/tinyfugue
       - run: npm run check
 
+      - name: Test quick-start server acquisition
+        run: python scripts/test-server-acquisition.py
+
       - name: Build server bundle
         run: ./scripts/build-server-bundle.sh
 

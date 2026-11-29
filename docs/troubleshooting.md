@@ -26,7 +26,7 @@ session don't establish that.
 
 - **Meaning:** In v0.6.0 and later, this message means Imp has no saved
   connection and is not trying to reach a relay.
-  prompt doesn't pick a connection.
+  Dismissing the prompt doesn't pick a connection.
 - **Check and recover:** Select **Set up connection** or go to
   **Settings → Connection → Manage**, then follow the
   [Windows connection guide](install-windows.md#configure-the-connection).
@@ -160,11 +160,11 @@ release it yourself before trying Managed SSH again.
 - **Meaning:** A validation error on **Save** concerns the form. Repeated
   reconnects after a successful save are not by themselves proof of a bad
   token: a wrong endpoint, TLS problem or unavailable gateway can look similar.
-- **Check and recover:** Confirm the `wss://…/state` URL and its current
-  43-character token came from the same server. Obtain the token from the
-  operator through a trusted private channel and enter it only in the
-  **Pairing token** field, never in the URL or a support report. The saved
-  token isn't displayed.
+- **Check and recover:** Confirm the connection code or the `wss://…/state`
+  URL and its current 43-character token came from the intended server.
+  Obtain the credential from the operator through a trusted private channel
+  and paste it only into Imp, never into a URL or a support report.
+  The saved token isn't displayed.
   Leave the field blank to keep the existing token only for the unchanged
   saved URL. When changing endpoints, enter the token for the new one, even
   if the installed version lets you save with a blank field. If the operator
@@ -191,7 +191,7 @@ release it yourself before trying Managed SSH again.
   Managed SSH require a restart. From v0.11.0, use **Save and connect** for
   server-login changes as well. An occupied forwarding port or an
   unconfirmed retirement of the previous tunnel can prevent activation.
-  retired. Closing the dialog and **Check connection** do not save changes.
+  Closing the dialog and **Check connection** do not save changes.
 - **Check and recover:** If the intended route is already saved for next
   launch, use **Quit Imp** in the Windows notification area and reopen Imp.
   Otherwise, choose the intended route in **Settings → Connection → Manage**
@@ -231,6 +231,11 @@ Use these only if you administer the affected installation, or pass them to
 its operator. Port and health checks show which part is reachable; they don't
 prove fresh updates from the intended character.
 
+If the installer reported a failed loopback HTTP probe, check the relay and
+feed with the [deployment checks](../deploy/operator-reference.md#verifying-the-deployment).
+The probe is a warning only; if you installed with `--no-start`, the installer
+didn't start or restart the services or stop ones that were already running.
+
 - **Local Mudlet:** After launching Imp on the Windows PC, check the local
   node from a terminal with
   `curl.exe --fail --silent --show-error http://127.0.0.1:8787/healthz`.
@@ -241,12 +246,17 @@ prove fresh updates from the intended character.
   verify the server relay is reachable on loopback. Don't expose the relay.
 - **Direct:** Have the operator check the loopback gateway and the
   [public TLS/WSS edge](../deploy/operator-reference.md#direct-wss-gateway-advanced).
-  Don't loosen permissions on the private configuration or credential file.
+  For NAT, a successful local TLS check doesn't show that the public hostname
+  works from the desktop. Test from outside the router's network without
+  bypassing TLS verification. Don't loosen permissions on the private
+  configuration or credential file.
 - **TinyFugue:** Have the operator check `imp-feed.service` and whether the
   relay sees a producer and snapshot. An `fwrite` error points to a feed or
   spool problem even if TinyFugue keeps running. With a producer but no
-  snapshot, verify [the hook loads early](../deploy/operator-reference.md#tinyfugue-startup-file)
-  and [GMCP supplies character identity and vitals](../integrations/tinyfugue/README.md#gmcp-login-and-character-identity).
+  character, confirm the [actual executable and startup file](../integrations/tinyfugue/README.md#prerequisites).
+  Verify that the Imp capture hook loads before connection or login commands
+  and that [GMCP supplies character identity and vitals](../integrations/tinyfugue/README.md#gmcp-login-and-character-identity).
+  Installing the hook doesn't load it into an already-running session.
 
 For server commands and remedies, see [common failure diagnostics](../deploy/operator-reference.md#common-failure-diagnostics)
 and [deployment checks](../deploy/operator-reference.md#verifying-the-deployment).

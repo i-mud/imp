@@ -9,7 +9,7 @@ mutually trusted. Untrusted multi-user hosts are unsupported.
 
 ## Install from a release bundle
 
-Run these steps **on the Linux host**, as the user who runs TinyFugue. Do not
+Install **on the Linux host**, as the user who runs TinyFugue. Do not
 run `install.sh` as root.
 
 - **Supported installer:** Debian 12+ or Ubuntu 24.04+ with `systemd --user`,
@@ -25,48 +25,31 @@ run `install.sh` as root.
 No source checkout, Node.js, npm, Rust, `uv`, or host Python is needed for a
 normal release installation.
 
-Download both assets from the same [official Imp release](https://github.com/i-mud/imp/releases/latest):
-
-- `imp-server-<version>-linux-x86_64.tar.gz`
-- `imp-server-<version>-linux-x86_64.tar.gz.sha256`
-
-In the download directory, replace `<version>` with the actual release version.
-Verify the archive **before extracting or executing anything from it**:
-
-```bash
-sha256sum -c imp-server-<version>-linux-x86_64.tar.gz.sha256
-```
-
-Proceed only if the archive reports `OK`:
-
-```bash
-tar -xzf imp-server-<version>-linux-x86_64.tar.gz
-cd imp-server-<version>
-```
+For the quick download and install, start with
+[On the Linux server](../docs/quickstart/tinyfugue-remote.md#on-the-linux-server).
+For separate downloads, see [Manual download and verification](#manual-download-and-verification)
+below. Either method uses one explicitly chosen release.
 
 ### TinyFugue startup file
 
-Before installing, check the startup banner in your normal TinyFugue session
-for the version. If you launch `tf` from your shell, `type -a tf` shows which
-executable or alias that command resolves to. Check the build's feature
-information for GMCP support, or confirm that your existing GMCP handlers
-receive events during normal play. For a custom build, an unclear launcher
-(such as a wrapper), or scripts that depend on `GMCP_LOGIN`, use the
-[detailed TinyFugue prerequisites](../integrations/tinyfugue/README.md#prerequisites).
+Use the [TinyFugue launcher and GMCP checks](../integrations/tinyfugue/README.md#prerequisites)
+to identify the executable, build and startup file your normal launch actually
+uses. These checks don't change or restart a running session.
 
 Identify the existing startup file your launcher uses. If you pass `-fFILE`,
 use that file. Without `-f`, TinyFugue looks for `.tfrc`, then `tfrc`, in your
 home directory before trying those names in the working directory. The
 installer assumes an existing `~/.tfrc`. If your launcher uses a different
 file, add the [documented `--tf-startup` option](operator-reference.md#tinyfugue-startup-file)
-to the installation command you choose below. The installer never creates or
-guesses an active startup file.
+to the installation command. If `~/.tfrc` is missing, the installer can ask
+for an existing file in an interactive terminal. It never creates or guesses
+an active startup file. If you aren't sure which file your launcher uses,
+confirm it before installing rather than letting the default modify another file.
 
 When inspection is safe, the installer backs up the file and prepends
 `/load ~/.config/imp/capture.tf`. If it leaves the file unchanged or finds an
 existing hook, verify the hook loads in your actual TinyFugue invocation before
-any connection or login. Follow the [TinyFugue integration instructions](../integrations/tinyfugue/README.md#running-normal-production-path)
-for manual loading; do not blindly prepend a command to a legacy world list.
+any connection or login. Do not blindly prepend a command to a legacy world list.
 The [startup file reference](operator-reference.md#tinyfugue-startup-file)
 covers inspection limits and rollback.
 
@@ -74,25 +57,54 @@ covers inspection limits and rollback.
 
 Choose how the desktop will connect before running the installer:
 
-- **SSH:** Choose **SSH** when prompted. Imp can manage the tunnel or use one
+- **1. SSH:** Choose **SSH** when prompted. Imp can manage the tunnel or use one
   you start. SSH creates no public edge. Bind the forward only to workstation
   loopback: it carries the whole relay port and adds no relay authentication.
-- **Direct WSS:** Follow the [Direct WSS guide](direct-wss.md) **instead of**
-  the SSH instructions below. It covers public DNS, firewalls, and what to
-  select when running the installer. Don't preinstall Caddy or expose the relay.
-- **Install only / configure later:** Choose this to install without setting
+- **2. Direct WSS:** Review the [Direct WSS guide](direct-wss.md) before running
+  the installer. It covers public DNS, firewalls, and the required installer
+  options. Don't preinstall Caddy or expose the relay.
+- **3. Install only / configure later:** Choose this to install without setting
   up fresh remote access.
 
 Fresh non-interactive installs must explicitly select `--connection ssh`,
 `--connection direct`, or `--connection none`; the installer does not guess.
 Direct needs a public hostname and, for a new pairing token, an interactive
-terminal. On an existing installation, `--connection none` preserves existing
-connection state; it does not disable Direct. See the
-[connection state reference](operator-reference.md#connection-selection)
+terminal. On an existing installation, omitting `--connection` or specifying
+`--connection none` preserves existing connection state; neither disables Direct.
+See the [connection state reference](operator-reference.md#connection-selection)
 for explicit changes on an existing installation.
 
-For a fresh interactive **SSH** or **Install only** setup with the default
-startup file, run this once from the extracted bundle and choose your method:
+### Manual download and verification
+
+In a fresh directory, download both of these assets from the **same**
+[official Imp release](https://github.com/i-mud/imp/releases):
+
+- `imp-server-VERSION-linux-x86_64.tar.gz`
+- `imp-server-VERSION-linux-x86_64.tar.gz.sha256`
+
+Replace `VERSION` below with the version in those filenames. From that
+directory, calculate the digest of the archive you actually downloaded:
+
+```bash
+sha256sum -- imp-server-VERSION-linux-x86_64.tar.gz
+```
+
+Open the downloaded `.sha256` in a text editor. It should contain one record.
+Only proceed if the filename is exactly the archive name above and all 64
+hexadecimal characters of the digest match your command's output. If either
+differs or the record is unclear, stop and download the matching assets again.
+Do not run `sha256sum -c` directly on the downloaded file.
+
+After verifying the archive, extract it and enter the bundle directory:
+
+```bash
+tar -xzf imp-server-VERSION-linux-x86_64.tar.gz
+cd -- ./imp-server-VERSION
+```
+
+For a fresh interactive install, run the following once, adding `--tf-startup
+FILE` if needed. Choose **SSH** or **Install only / configure later** as above,
+or follow the [Direct WSS instructions](direct-wss.md) for Direct.
 
 ```bash
 ./install.sh
@@ -113,16 +125,24 @@ The installer warns about missing lingering; it does not enable it for you.
 
 ## Verifying the deployment
 
-On the server, check that both units report `active` and the local relay answers:
+The installer reports if it enabled the relay and feed and checked them active.
+To diagnose a warning or check an older installation, run these on the server:
 
 ```bash
 systemctl --user is-active imp-relay.service imp-feed.service
 curl --fail --silent --show-error http://127.0.0.1:8787/healthz
 ```
 
+With `curl` installed, the installer checks the loopback relay with a
+two-second limit. A failed probe is a warning, not a rollback. Neither that
+probe nor active services prove that the desktop can connect or that game
+data is live.
+
 Continue with your chosen desktop route: [Managed SSH](ssh.md#managed-ssh),
 [External SSH](ssh.md#external-ssh), or [Direct WSS](direct-wss.md#direct-desktop-configuration).
 If you haven't installed the desktop yet, see [Install Imp on Windows](../docs/install-windows.md#install-imp).
+The published v0.11.0 server installer may print older desktop labels or
+restart instructions; use the guide for your installed desktop version.
 Start TinyFugue with its verified startup file, sign in to the intended character, and play
 normally. **Setup is complete when that character's vitals visibly update in
 Imp.** A working tunnel, successful authentication, or retained snapshot alone
@@ -134,15 +154,21 @@ HUD does not update.
 
 ## Normal upgrade
 
-Download, verify, and extract the new release as above, then run `./install.sh`
-without `--connection`. If you used `--tf-startup`, supply the same active file
-again. An ordinary upgrade does not ask for a connection choice, change or
-rotate credentials, or change which connection is enabled. If activation fails,
+Choose the new release that matches your desktop. Use the
+[quick-start block](../docs/quickstart/tinyfugue-remote.md#on-the-linux-server)
+without adding a connection option, or [verify and extract it manually](#manual-download-and-verification)
+and run `./install.sh` without `--connection`. If you used `--tf-startup`,
+supply the same active file again. An ordinary upgrade does not ask for a
+connection choice, rotate credentials or change which connection is enabled.
+Use `--no-start` to install without starting, restarting, enabling, or
+stopping user services;
+it leaves running services running, not necessarily on the newly installed
+runtime. If activation fails,
 the installer attempts to restore the previous installation. If it reports
 incomplete restoration, stop and keep the rollback backups it names.
-If the corrected TinyFugue executable is already running, run
-`/load ~/.config/imp/capture.tf` in it once to load the new hook; copying the
-hook does not reload the running process.
+If TinyFugue is already running, follow the
+[live-session hook reload instructions](../integrations/tinyfugue/README.md#running-normal-production-path);
+copying the hook doesn't reload the running process.
 
 ## Further reference
 

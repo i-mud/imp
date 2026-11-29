@@ -60,8 +60,8 @@ The installer:
   `current/bin/<name>`, migrating legitimate legacy helper links;
 - installs `~/.config/imp/capture.tf`;
 - installs the relay, feed, and optional gateway user units;
-- enables and starts `imp-relay.service` and `imp-feed.service`;
-- preserves and rolls back the previous installation if activation fails; and
+- normally enables and starts `imp-relay.service` and `imp-feed.service`;
+- attempts to restore the previous installation if activation fails; and
 - preserves existing gateway credentials and enabled/active state on ordinary
   reinstall/upgrade, restarting an already-active gateway on the selected runtime.
   Explicit connection changes follow the [connection selection rules](#connection-selection).
@@ -87,7 +87,7 @@ silently perform privileged system configuration.
 
 ## TinyFugue startup file
 
-Start with the [TinyFugue prerequisites](../integrations/tinyfugue/README.md#prerequisites)
+Start with the read-only [TinyFugue launcher and GMCP checks](../integrations/tinyfugue/README.md#prerequisites)
 to verify the quote-readiness fix, GMCP support (including `GMCP_LOGIN` where
 your login scripts use it), and the actual executable and startup path.
 
@@ -99,9 +99,13 @@ safe, Imp backs it up, then prepends this line before all original commands:
 ```
 
 The original bytes remain after the new line; ownership and permissions are
-preserved. Normal installation rollback restores the original content. Duplicate
-detection covers one level of literal absolute or `~/` `/load` paths. An existing
-exact hook is retained without rewriting; its ordering is not established.
+preserved. The installer prints the backup path. Installation rollback
+normally restores the original content. To undo just the insertion later,
+compare the selected file with that backup, then restore it if you haven't
+made other changes, or remove just the inserted line if you have. Neither
+restoring the file nor installing it changes a running TF session.
+Duplicate detection covers one level of literal absolute or `~/` `/load` paths.
+An existing exact hook is retained without rewriting; its ordering is not established.
 
 Recognized relative, deeper, or computed includes and `/eval` or `/require`
 commands make inspection uncertain. BOM-prefixed files and legacy plain-world
@@ -117,7 +121,8 @@ If `~/.tfrc` is absent and both stdin and stdout are interactive, the installer
 asks for an explicit path to an existing startup file. It never creates one or
 guesses a custom file. TinyFugue can fall back to working-directory startup files,
 so creating `~/.tfrc` could change which configuration it loads. For a custom
-startup file or unattended install without `~/.tfrc`, supply the file:
+startup file or unattended install without `~/.tfrc`, supply the file. It must
+be an existing regular file that you own and can read and write:
 
 ```bash
 ./install.sh --tf-startup "/path/to/active TinyFugue/startup-file"
@@ -219,8 +224,8 @@ installation evidence; one missing file does not make an install fresh.
   are being started, explicit SSH stops/disables the gateway but retains
   `gateway.env`; it disables only an unchanged Imp-owned Caddy listener.
   Operator-owned web configuration is never disabled or modified. With
-  `--no-start`, completion reports installed/configured for SSH, not ready;
-  existing gateway and public-edge state is preserved.
+  `--no-start`, no user services are started or stopped, and existing gateway
+  and public-edge state is preserved.
 - **direct** requires live services and a public DNS hostname. When no
   `gateway.env` exists, it also requires interactive stdin/stdout for a new
   verified handoff of a reusable token displayed once. With retained credentials,
@@ -230,15 +235,20 @@ installation evidence; one missing file does not make an install fresh.
 - **none** installs normal components without configuring fresh Direct access.
   On an existing installation it preserves credentials, gateway state, and
   public-edge identity; it does not mean delete or disable Direct. Fresh
-  install-only completion reports no remote connection configured and Direct
-  unconfigured; existing-install completion reports connection configuration
-  preserved.
+  install-only completion reports that no Direct connection was configured.
+  On an existing install, the receipt reports preservation instead.
 - **no option on an existing install** preserves connection state and
   operator-owned public edges. No implicit credential rotation occurs.
   Explicit Direct upgrades may migrate exact owned legacy edge policy even when
   inactive; no-option and `none` only attempt migration if the incoming gateway
   was enabled or active. `--no-start` uses that original snapshot while preserving
   existing connection services rather than applying an SSH transition.
+
+`--no-start` installs files and units but does not start, restart, enable, or
+stop Imp user services. Already running services aren't switched to the new
+runtime by the installer. The option does not turn off a retained Direct edge
+or skip eligible owned edge-policy migration. At a later upgrade, again pass
+`--tf-startup` if your normal launcher uses an alternate file.
 
 **Managed**, **External**, **Direct**, and **Local** are desktop choices, not
 four server installation modes.
@@ -413,11 +423,12 @@ package installation is not transactionally reversed.
 If `gateway.env` already exists, explicit Direct installation preserves it and
 the public-edge identity while migrating eligible owned legacy policy, does not
 call no-op setup as verification, and prints no Direct-ready or new-token claim.
-Keep using the existing URL/token. For a new
-verified handoff, deliberately configure/enable the public edge, inspect
-`imp-direct-wss status`, ensure the gateway is active, then use
-`imp-direct-wss rotate --public-url wss://HOST/state` interactively.
-On a NAT host add `--verify-via-loopback` to that deliberate rotation command.
+Keep using the existing URL/token. Do not assume a new `--hostname` was applied
+or use it as authorization to rotate. For a deliberate new handoff, first
+verify the public-edge identity and reachability, inspect `imp-direct-wss
+status`, and ensure the gateway is active. Then follow the
+[rotation procedure](direct-wss.md#existing-direct-credentials-and-recovery)
+with the verified endpoint and the NAT option only if applicable.
 Explicit Direct upgrades migrate eligible exact owned version-1 direct/version-2
 NAT policy to schema 3 even when the incoming gateway is disabled and inactive.
 No-option upgrades and `none` preserve connection selection and only attempt
@@ -787,7 +798,10 @@ port `8788`; do not provision infrastructure or change Caddy, DNS, or TLS.
 
 ## Verifying the deployment
 
-On the server, verify the relay and feed in any connection mode:
+On the server, verify the relay and feed in any connection mode. If you used
+`--no-start`, the installer didn't activate the services; these checks show
+what's currently running, if anything. A warning from the installer's optional
+loopback HTTP probe does not change the install result.
 
 ```bash
 # Required services are active.
@@ -845,8 +859,9 @@ curl --fail --silent --show-error http://127.0.0.1:8788/healthz
 # expect: {"status":"ok"}
 ```
 
-From a machine that can reach the public address (outside the NAT if it does
-not support hairpinning), replace `imp.example.com` with your hostname:
+From a machine that can reach the public address, replace `imp.example.com`
+with your hostname. For NAT, test from outside the router's network to
+establish external reachability, even if hairpinning works from the LAN:
 
 ```bash
 curl --silent --show-error --include https://imp.example.com/healthz
@@ -854,6 +869,10 @@ curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' https
 # /healthz: 200 with {"status":"ok"}, or 404 if intentionally not exposed
 # /ingest must return 404
 ```
+
+These HTTP checks don't authenticate the desktop or prove fresh game data.
+See [bounded public verification](#bounded-public-verification) for the
+authenticated check, and pair from outside the NAT to verify the desktop path.
 
 ## Common failure diagnostics
 

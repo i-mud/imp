@@ -1562,11 +1562,41 @@ def test_public_verification_precedes_handoff(
         ("/unknown", True),
         ("/healthz", False),
     ]
+    output = stdout.getvalue()
+    verification = (
+        "Public WSS endpoint: verified locally, not from outside the router."
+        if loopback
+        else "Public WSS endpoint: verified."
+    )
+    assert output.index(verification) < output.index(TOKEN)
+    assert f"Public state URL: {url}\n" in output
     if loopback:
         # Public name is the TLS identity and Host but is never resolved or dialed.
         assert set(public_edge.sni) == set(public_edge.hosts) == {"imp.example.test"}
         assert public_edge.lookups == []
-        assert stdout.getvalue().index("Public WSS endpoint: verified") < stdout.getvalue().index(TOKEN)
+
+
+def test_public_handoff_offers_manual_entry_for_url_without_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, public_edge: SimpleNamespace
+) -> None:
+    home = _home(tmp_path, monkeypatch)
+    _fake_systemctl(home, monkeypatch, active=False, enabled=False)
+    monkeypatch.setattr(secrets, "token_urlsafe", lambda length: TOKEN)
+    monkeypatch.setattr(direct_wss, "_verify_gateway", lambda token: None)
+    stdout, _ = _tty_streams(monkeypatch)
+
+    # The same TLS endpoint works with an uppercase hostname, not supported by codes.
+    url = public_edge.url.replace("localhost", "LOCALHOST")
+    assert direct_wss.main(["setup", "--public-url", url]) == 0
+    output = stdout.getvalue()
+    if (
+        f"Public state URL: {url}\n" not in output
+        or "No connection code for this URL. Enter the URL and pairing token manually." not in output
+        or "Save and connect" not in output
+        or "imp1." in output
+        or not output.endswith(TOKEN + "\n")
+    ):
+        pytest.fail("verified handoff did not offer manual entry without a connection code")
 
 
 @pytest.mark.parametrize("fault", ["code", "partial-write", "flush"])
