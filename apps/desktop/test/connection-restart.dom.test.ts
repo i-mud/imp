@@ -2,8 +2,13 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as WindowApi from '@tauri-apps/api/window';
 import type * as CoreApi from '@tauri-apps/api/core';
+import type * as Tunnel from '../src/lib/tunnel.ts';
 
-const native = vi.hoisted(() => ({ invoke: vi.fn(), setSize: vi.fn().mockResolvedValue(undefined) }));
+const native = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  reload: vi.fn(),
+  setSize: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...(await importOriginal<typeof CoreApi>()),
   invoke: native.invoke,
@@ -13,10 +18,14 @@ vi.mock('@tauri-apps/api/window', async (importOriginal) => ({
   ...(await importOriginal<typeof WindowApi>()),
   getCurrentWindow: () => ({ setSize: native.setSize }),
 }));
+vi.mock('../src/lib/tunnel.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof Tunnel>()),
+  reloadPage: native.reload,
+}));
 
 import App from '../src/App.svelte';
 import { createRuntimeClients } from '../src/lib/config.ts';
-import type { ConnectionSettings, ConnectionSettingsUpdate } from '../src/lib/tunnel.ts';
+import type { ConnectionSettings } from '../src/lib/tunnel.ts';
 import { waitForDomTransition } from './dom-transition.ts';
 
 let app: object | undefined;
@@ -57,6 +66,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   vi.useRealTimers();
   native.invoke.mockReset();
+  native.reload.mockReset();
   native.setSize.mockClear();
 });
 
@@ -116,8 +126,8 @@ it.each([
     }
     if (command === 'save_connection_settings') {
       return {
-        outcome: 'restart_required',
-        settings: { running: null, saved: GUIDED, pendingRestart: true },
+        outcome: 'activated',
+        settings: { running: GUIDED, saved: GUIDED, pendingRestart: false },
       };
     }
     throw new Error(`Unexpected native command: ${command}`);
@@ -150,20 +160,14 @@ it.each([
       await input('ssh-host', SSH_DESTINATION.host);
       await input('ssh-username', SSH_DESTINATION.username);
       await click('button[type="submit"]');
-      await vi.waitFor(() => {
-        flushSync();
-        expect(target.querySelector('button[type="submit"]:disabled')).toBeNull();
-      });
+      await vi.waitFor(() => expect(native.reload).toHaveBeenCalledOnce());
       expect(native.invoke).toHaveBeenCalledWith('save_connection_settings', {
         generation: 1,
-        connect: false,
+        connect: true,
         update: { mode: 'managed', sshDestination: SSH_DESTINATION },
       });
-      expect(target.textContent).toContain('Saved, but not in use yet. Restart Imp');
+      expect(target.textContent).not.toContain('Restart Imp');
       expect(target.querySelector('.vitals, .compact-primary, .action-bar')).toBeNull();
-      await click('[aria-label="Close connection settings"]');
-      expect(target.textContent).toContain('Restart Imp to use the saved connection.');
-      expect(target.querySelector('[data-connection-setup-trigger]')).toBeNull();
     } else if (config === 'unavailable') {
       await click('[aria-label="Settings"]');
       await click('[data-connection-manager-trigger]');
@@ -185,7 +189,7 @@ it.each([
   }
 });
 
-it('keeps the running Direct client while a server login is saved for restart', async ({ signal }) => {
+it('loads a previously reserved server login separately while keeping the running Direct client', async () => {
   vi.stubEnv('VITE_IMP_SOURCE', 'relay');
   Object.defineProperty(globalThis, '__TAURI_INTERNALS__', { configurable: true, value: {} });
   localStorage.setItem('imp.display-mode', 'expanded');
@@ -197,18 +201,12 @@ it('keeps the running Direct client while a server login is saved for restart', 
     hasPairingToken: true,
   };
   const replacementUrl = 'wss://replacement.fixture.invalid/state';
-  let saved = direct;
-  const check = Promise.withResolvers<string>();
-  native.invoke.mockImplementation(async (command: string, args?: { update: ConnectionSettingsUpdate }) => {
+  native.invoke.mockImplementation(async (command: string) => {
     if (command === 'connection_config') {
       return { mode: 'direct', stateUrl: direct.remoteUrl, authenticationToken: token, generation: 3 };
     }
-    if (command === 'connection_settings')
-      return { running: direct, saved, pendingRestart: saved !== direct };
-    if (command === 'check_managed_connection') return check.promise;
-    if (command === 'save_connection_settings' && args?.update.mode === 'managed') {
-      saved = GUIDED;
-      return { outcome: 'restart_required', settings: { running: direct, saved, pendingRestart: true } };
+    if (command === 'connection_settings') {
+      return { running: direct, saved: GUIDED, pendingRestart: true };
     }
     throw new Error(`Unexpected native command: ${command}`);
   });
@@ -242,10 +240,12 @@ it('keeps the running Direct client while a server login is saved for restart', 
     expect(document.querySelector('input[name="client-location"][value="remote"]')).not.toBeNull();
   });
   expect(document.body.textContent).toContain('In use');
-  expect(document.body.textContent).not.toContain('Saved for next launch');
+  expect(document.body.textContent).toContain('Saved for next launch');
   expect(document.querySelector<HTMLInputElement>('input[name="remote-method"]:checked')?.value).toBe(
-    'direct',
+    'managed',
   );
+  await click('input[name="remote-method"][value="direct"]');
+  await click('button[name="direct-manual-entry"]');
   expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe('');
   // A changed Direct endpoint needs its own token before anything crosses IPC.
   await input('url', replacementUrl);
@@ -254,49 +254,7 @@ it('keeps the running Direct client while a server login is saved for restart', 
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(
     'Enter the pairing token for this endpoint.',
   );
-  await input('url', direct.remoteUrl);
-  expect(document.body.textContent).toContain('Leave the token blank to keep your saved credential.');
-
-  await click('input[name="remote-method"][value="managed"]');
-  await input('ssh-host', SSH_DESTINATION.host);
-  await input('ssh-username', SSH_DESTINATION.username);
-  // Server logins still switch only on restart, so Save does not offer to connect.
-  expect(document.querySelector('button[type="submit"]')?.textContent?.trim()).toBe('Save');
-  const storage = Object.entries(localStorage);
-  await click('button[name="check-managed-connection"]');
-  const invocation = native.invoke.mock.calls.find(([command]) => command === 'check_managed_connection');
-  const requestId = invocation?.[1]?.requestId;
-  expect(native.invoke).toHaveBeenLastCalledWith('check_managed_connection', {
-    requestId,
-    destination: { sshDestination: SSH_DESTINATION },
-  });
-  expect(document.querySelector('#managed-check-status')?.textContent).toBe('Checking connection…');
-  expect(document.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
-  check.resolve('live');
-  await waitForDomTransition(() => !document.querySelector('button[name="cancel-managed-check"]'), signal);
-  expect(document.querySelector('#managed-check-status')?.textContent).toBe(
-    'The remote Imp node reported live state during this check.',
-  );
-  expect(Object.entries(localStorage)).toEqual(storage);
-  await submit();
-  await click('button[aria-describedby="discard-direct-warning"]');
-  await vi.waitFor(() => {
-    flushSync();
-    expect(document.querySelector('.saved-message')?.textContent).toContain(
-      'Saved, but not in use yet. Restart Imp',
-    );
-  });
-  expect(native.invoke.mock.calls.filter(([command]) => command === 'save_connection_settings')).toEqual([
-    [
-      'save_connection_settings',
-      { generation: 3, connect: false, update: { mode: 'managed', sshDestination: SSH_DESTINATION } },
-    ],
-  ]);
-  expect(native.invoke.mock.calls.filter(([command]) => command === 'connection_config')).toHaveLength(1);
-  // A restart-only save never pauses or replaces the running consumer.
-  expect(sockets).toEqual([socket]);
-  expect(start).toHaveBeenCalledOnce();
-  expect(stop).toHaveBeenCalledTimes(initialStops);
+  expect(document.querySelector('button[type="submit"]')?.textContent?.trim()).toBe('Save and connect');
   expect(socket.close).not.toHaveBeenCalled();
 
   await click('[aria-label="Close connection settings"]');

@@ -27,7 +27,23 @@ interface NodeStatus {
   readonly diagnostic: NodeDiagnostic;
 }
 
-export type RuntimeConnectionConfig =
+export const GAMEPLAY_RETIREMENT_UNCONFIRMED = 'gameplay_retirement_unconfirmed';
+export type RouteIssue =
+  typeof GAMEPLAY_RETIREMENT_UNCONFIRMED | 'managed_port_occupied' | 'replacement_unavailable';
+
+export const ROUTE_ISSUE_MESSAGES: Record<RouteIssue, string> = {
+  gameplay_retirement_unconfirmed:
+    'Imp could not confirm that the previous SSH tunnel stopped. Quit and reopen Imp before checking or saving connections.',
+  managed_port_occupied:
+    'The local SSH forwarding port (8789) is in use. Stop the other tunnel or application, then try again.',
+  replacement_unavailable:
+    'The saved connection could not start. Quit and reopen Imp to use the saved connection.',
+};
+
+export type RuntimeConnectionConfig = {
+  readonly managedGameplay?: true;
+  readonly routeIssue?: RouteIssue;
+} & (
   | {
       readonly mode: 'local';
       readonly stateUrl: string | null;
@@ -42,7 +58,8 @@ export type RuntimeConnectionConfig =
       readonly mode: 'unconfigured' | 'unavailable';
       readonly stateUrl: null;
       readonly authenticationToken: null;
-    };
+    }
+);
 
 export type ConnectionMode = 'external' | 'local' | 'managed' | 'direct';
 
@@ -64,16 +81,22 @@ export interface ConnectionSettingsState {
   readonly running: ConnectionSettings | null;
   readonly saved: ConnectionSettings | null;
   readonly pendingRestart: boolean;
+  readonly routeIssue?: RouteIssue;
 }
 
 /**
  * Native result of one save-and-connect request. `refused` changed nothing;
- * after `activated` or `stale` only a new page may consume or change settings.
+ * after `activated`, `saved_not_activated`, or `stale` only a new page may consume or change settings.
  */
 export type SaveOutcome =
   | {
       readonly outcome: 'activated' | 'unchanged' | 'restart_required';
       readonly settings: ConnectionSettingsState;
+    }
+  | {
+      readonly outcome: 'saved_not_activated';
+      readonly settings: ConnectionSettingsState;
+      readonly error: RouteIssue;
     }
   | { readonly outcome: 'stale' }
   | { readonly outcome: 'refused'; readonly error: string };
@@ -118,6 +141,16 @@ export const MANAGED_CHECK_RESTART_MESSAGE =
   'Imp could not confirm that a connection check stopped. Quit and reopen Imp before checking or saving connections.';
 const checkRestartRequired = writable(false);
 export const managedCheckRestartRequired = readonly(checkRestartRequired);
+const gameplayRestartRequired = writable(false);
+export const managedGameplayRestartRequired = readonly(gameplayRestartRequired);
+
+type CheckOutcome =
+  ManagedCheckResult | typeof RETIREMENT_UNCONFIRMED | typeof GAMEPLAY_RETIREMENT_UNCONFIRMED;
+
+function recordRetirementFault(outcome: string): void {
+  if (outcome === RETIREMENT_UNCONFIRMED) checkRestartRequired.set(true);
+  if (outcome === GAMEPLAY_RETIREMENT_UNCONFIRMED) gameplayRestartRequired.set(true);
+}
 const MANAGED_CHECK_SEQUENCE_KEY = 'imp.managed-check-sequence';
 
 const POLL_INTERVAL_MS = 2_000;
@@ -148,6 +181,7 @@ function isTauriRuntime(): boolean {
  * bridge in the desktop build must not fall back to the development endpoint.
  */
 export async function loadConnectionConfig(): Promise<RuntimeConnectionConfig> {
+  pageGeneration = null;
   if (!isTauriRuntime()) {
     return {
       mode: import.meta.env.TAURI_ENV_PLATFORM === undefined ? 'local' : 'unavailable',
@@ -186,9 +220,8 @@ export async function loadConnectionSettings(): Promise<ConnectionSettingsState 
 
 /**
  * Saves native connection settings from this page. With `connect`, native code
- * also makes them the running route when no owned SSH process would change, so
- * the caller must already have retired its consumer. A rejected promise means
- * the outcome is unknown, never that nothing changed.
+ * may replace the running route, so the caller must already have retired its
+ * consumer. A rejected promise means the outcome is unknown.
  */
 export async function saveConnectionSettings(
   update: ConnectionSettingsUpdate,
@@ -197,7 +230,6 @@ export async function saveConnectionSettings(
   if (!isTauriRuntime()) {
     throw new Error('Native connection settings are unavailable outside Tauri.');
   }
-  if (get(checkRestartRequired)) return { outcome: 'refused', error: RETIREMENT_UNCONFIRMED };
   // Without a boot identity only a new page can learn what is running.
   if (pageGeneration === null) return { outcome: 'stale' };
 
@@ -206,13 +238,24 @@ export async function saveConnectionSettings(
     connect,
     update,
   });
-  if (result.outcome === 'refused' && result.error === RETIREMENT_UNCONFIRMED) checkRestartRequired.set(true);
+  if (result.outcome === 'refused' || result.outcome === 'saved_not_activated') {
+    recordRetirementFault(result.error);
+  }
   return result;
 }
 
-/** Managed SSH routes still switch only on restart; other saves can connect right away. */
-export function connectsLive(running: ConnectionSettings | null, mode: ConnectionMode): boolean {
-  return mode !== 'managed' && running?.mode !== 'managed';
+/** Captures this page's boot identity before either Managed client can open a socket. */
+export function managedGameplayGuard(): () => Promise<boolean> {
+  const generation = pageGeneration;
+  return async () => {
+    if (generation === null || generation !== pageGeneration || !isTauriRuntime()) return false;
+    try {
+      const ready = await invoke<boolean>('managed_gameplay_ready', { generation });
+      return ready === true && generation === pageGeneration;
+    } catch {
+      return false;
+    }
+  };
 }
 
 /** Replaces this page through the normal startup path; retire its consumer first. */
@@ -230,10 +273,13 @@ export async function restoreManagedCheckState(): Promise<void> {
   checkPending.set(true);
   try {
     for (;;) {
-      const state = await invoke<{ readonly checkActive: boolean; readonly restartRequired: boolean }>(
-        'managed_check_state',
-      );
+      const state = await invoke<{
+        readonly checkActive: boolean;
+        readonly restartRequired: boolean;
+        readonly gameplayRestartRequired?: boolean;
+      }>('managed_check_state');
       if (state.restartRequired) checkRestartRequired.set(true);
+      if (state.gameplayRestartRequired) gameplayRestartRequired.set(true);
       if (!state.checkActive) break;
     }
   } catch {
@@ -245,8 +291,10 @@ export async function restoreManagedCheckState(): Promise<void> {
 
 export function checkManagedConnection(
   destination: ManagedCheckDestination,
-): { requestId: number; result: Promise<ManagedCheckResult | typeof RETIREMENT_UNCONFIRMED> } | null {
-  if (!isTauriRuntime() || get(checkPending) || get(checkRestartRequired)) return null;
+): { requestId: number; result: Promise<CheckOutcome> } | null {
+  if (!isTauriRuntime() || get(checkPending) || get(checkRestartRequired) || get(gameplayRestartRequired)) {
+    return null;
+  }
 
   // Native stays up across WebView reloads; keep only the request counter in this session.
   const requestId = Number(sessionStorage.getItem(MANAGED_CHECK_SEQUENCE_KEY)) + 1;
@@ -256,13 +304,10 @@ export function checkManagedConnection(
   sessionStorage.setItem(MANAGED_CHECK_SEQUENCE_KEY, String(requestId));
 
   checkPending.set(true);
-  const result = (async (): Promise<ManagedCheckResult | typeof RETIREMENT_UNCONFIRMED> => {
+  const result = (async (): Promise<CheckOutcome> => {
     try {
-      const outcome = await invoke<ManagedCheckResult | typeof RETIREMENT_UNCONFIRMED>(
-        'check_managed_connection',
-        { requestId, destination },
-      );
-      if (outcome === RETIREMENT_UNCONFIRMED) checkRestartRequired.set(true);
+      const outcome = await invoke<CheckOutcome>('check_managed_connection', { requestId, destination });
+      recordRetirementFault(outcome);
       return outcome;
     } catch {
       return 'connection_failed';
@@ -290,6 +335,7 @@ export async function cancelManagedConnection(requestId: number): Promise<void> 
 export function watchConnectionDiagnostics(source: 'node' | 'tunnel'): () => string | null {
   if (!isTauriRuntime()) return () => null;
 
+  const args = source === 'tunnel' && pageGeneration !== null ? { generation: pageGeneration } : undefined;
   let lastKnownDetail: string | null = null;
   const pollOnce = (): void => {
     const request =
@@ -297,8 +343,8 @@ export function watchConnectionDiagnostics(source: 'node' | 'tunnel'): () => str
         ? invoke<NodeStatus>('node_status').then(
             (status) => DETAIL_BY_NODE_DIAGNOSTIC[status.diagnostic] ?? null,
           )
-        : invoke<TunnelStatus>('tunnel_status').then(
-            (status) => DETAIL_BY_DIAGNOSTIC[status.diagnostic] ?? null,
+        : invoke<TunnelStatus | null>('tunnel_status', args).then((status) =>
+            status === null ? null : (DETAIL_BY_DIAGNOSTIC[status.diagnostic] ?? null),
           );
 
     request

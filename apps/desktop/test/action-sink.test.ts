@@ -53,6 +53,36 @@ describe('RelayActionSink', () => {
     expect(sockets).toHaveLength(0);
   });
 
+  it('opens an action socket only on fresh permission and never retries a refusal', async () => {
+    const ready = Promise.withResolvers<boolean>();
+    const socket = new FakeWebSocket();
+    const factory = vi.fn(() => socket);
+    const canConnect = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('bridge unavailable'))
+      .mockReturnValueOnce(ready.promise);
+    const sink = new RelayActionSink({
+      url: 'ws://127.0.0.1:8789/action',
+      webSocketFactory: factory,
+      canConnect,
+    });
+
+    await expect(sink.send(context, 'first')).resolves.toMatchObject({ status: 'rejected' });
+    await expect(sink.send(context, 'second')).resolves.toMatchObject({ status: 'rejected' });
+    const result = sink.send(context, 'look');
+    expect(factory).not.toHaveBeenCalled();
+    ready.resolve(true);
+    await ready.promise;
+    expect(canConnect).toHaveBeenCalledTimes(3);
+    expect(factory).toHaveBeenCalledExactlyOnceWith('ws://127.0.0.1:8789/action');
+    socket.emit('open', new Event('open'));
+    expect(socket.sent).toEqual([JSON.stringify({ type: 'action', protocol: 2, context, command: 'look' })]);
+    socket.emit('close', new Event('close'));
+    await expect(result).resolves.toMatchObject({ status: 'unknown' });
+    expect(factory).toHaveBeenCalledTimes(1);
+  });
+
   it('uses one ephemeral socket and returns the relay result', async () => {
     const sockets: FakeWebSocket[] = [];
     const sink = createSink(sockets);

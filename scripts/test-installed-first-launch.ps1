@@ -244,11 +244,12 @@ function Wait-FixtureGone {
 
 function Start-Desktop([string]$Log, [bool]$UseEnvironment, [ref]$Process, $ManagedFixture = $null, $ExternalRelay = $null) {
     if ($ManagedFixture) {
+        $ExpectedPorts = if ($ManagedFixture.ListenerPorts) { $ManagedFixture.ListenerPorts } else { 8787, 8789 }
         $Listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8787, 8788, 8789 -ErrorAction SilentlyContinue)
-        if ($Listeners.Count -ne 2 -or ($Listeners.LocalPort -notcontains 8787) -or
-            ($Listeners.LocalPort -notcontains 8789) -or
+        if ($Listeners.Count -ne @($ExpectedPorts).Count -or
+            ($ExpectedPorts | Where-Object { $_ -notin $Listeners.LocalPort }) -or
             ($Listeners | Where-Object { $_.LocalAddress -ne '127.0.0.1' -or $_.OwningProcess -ne $ManagedFixture.backendPid })) {
-            throw 'The two isolated Managed fixture listeners do not match the owned loopback backend'
+            throw 'The Managed fixture runtime ports do not match its owned loopback listeners'
         }
     } elseif ($ExternalRelay) {
         $Listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8787, 8788, 8789 -ErrorAction SilentlyContinue)
@@ -539,6 +540,81 @@ function Test-InstalledManagedDiagnostic([int]$BlockedPort) {
     }
 }
 
+function Test-InstalledManagedRoundTrip([int]$BlockedPort) {
+    Wait-FixtureGone
+    $Scratch = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('imp-managed-switch-' + [guid]::NewGuid()))).FullName
+    $Directory = (New-Item -ItemType Directory -Path (Join-Path $Scratch 'fixture')).FullName
+    $Ready = Join-Path $Directory 'ready.json'
+    $Log = Join-Path $Scratch 'desktop.log'
+    $Fixture = $Desktop = $Manifest = $null
+    try {
+        $Start = [Diagnostics.ProcessStartInfo]::new((Get-Command uv.exe).Source)
+        $Start.WorkingDirectory = Split-Path $PSScriptRoot
+        $Start.UseShellExecute = $false
+        $Start.RedirectStandardInput = $true
+        foreach ($Argument in 'run', '--locked', '--project', 'services/relay', 'python', '-u',
+                'scripts/test-managed-switch.py', 'installed', $Directory) {
+            $Start.ArgumentList.Add($Argument)
+        }
+        $Fixture = [Diagnostics.Process]::Start($Start)
+        $Deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while (!(Test-Path -LiteralPath $Ready -PathType Leaf)) {
+            if ($Fixture.HasExited -or [DateTime]::UtcNow -ge $Deadline) {
+                throw 'The two disposable SSH targets did not become ready'
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        $Manifest = Get-Content -LiteralPath $Ready -Raw | ConvertFrom-Json
+        # The two isolated sshd processes forward to a fixture-owned loopback demultiplexer.
+        # The independent desktop-owned node is verified in the separate Local/External scenario.
+        $ExpectedListeners = @{ backendPid = [int]$Manifest.backendPid; ListenerPorts = @(8787) }
+        Remove-Item -LiteralPath $TunnelConfig
+        Start-FixtureDesktop $Log ([ref]$Desktop) $ExpectedListeners
+        Invoke-ConnectionUi $Desktop 'managed-round-trip' $BlockedPort $Directory
+        if ($Desktop.HasExited) { throw 'Installed desktop exited during the Managed round trip' }
+        if (@(Select-String -Path $Log -Pattern '^imp: owned SSH pid=').Count -ne 5 -or
+            (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Desktop.Id) AND Name='ssh.exe'") -or
+            (Get-NetTCPConnection -State Listen -LocalPort 8789 -ErrorAction SilentlyContinue)) {
+            throw 'The live transitions did not start and retire exactly their five owned SSH children'
+        }
+        if (Select-String -Path $Log -Pattern '^imp: owned (node|gateway) pid=' -Quiet) {
+            throw 'The installed round trip replaced an independently owned service'
+        }
+    } finally {
+        $CleanupErrors = @()
+        try {
+            if ($Desktop) { Stop-FixtureDesktop $Desktop $Log }
+        } catch { $CleanupErrors += 'Could not stop the installed round-trip desktop' }
+        try {
+            if ($Fixture) {
+                try {
+                    $Fixture.StandardInput.Close()
+                    if (!$Fixture.WaitForExit(15000) -or $Fixture.ExitCode -ne 0) {
+                        throw 'SSH fixture cleanup failed'
+                    }
+                } finally {
+                    if (!$Fixture.HasExited) {
+                        $Fixture.Kill($true)
+                        $null = $Fixture.WaitForExit(10000)
+                    }
+                    $Fixture.Dispose()
+                }
+            }
+        } catch { $CleanupErrors += 'The disposable SSH targets did not exit cleanly' }
+        try {
+            if ($Manifest -and (Get-NetTCPConnection -State Listen -LocalPort $Manifest.a.port, $Manifest.b.port -ErrorAction SilentlyContinue)) {
+                throw 'A disposable SSH target still listens'
+            }
+            Wait-FixtureGone
+        } catch { $CleanupErrors += 'A disposable round-trip listener or process survived cleanup' }
+        try {
+            Remove-Item -LiteralPath $Scratch -Recurse -Force
+        } catch { $CleanupErrors += 'Could not remove the disposable round-trip fixtures' }
+        foreach ($Message in $CleanupErrors) { Write-Warning $Message -WarningAction Continue }
+        if ($CleanupErrors) { $script:FixtureCleanupFailed = $true }
+    }
+}
+
 $Completed = $false
 $CodePhaseRan = $false
 $FixtureCleanupFailed = $false
@@ -604,9 +680,12 @@ if ($CheckConnectionUi) {
         foreach ($Case in @(
                 @{ Phase = 'deferred' },
                 @{ Phase = 'local' },
-                @{ Phase = 'managed'; Config = @{ mode = 'managed'; sshTarget = "ssh://imp-fixture@127.0.0.1:$Port" } },
-                @{ Phase = 'managed-structured'; Config = @{ mode = 'local' } },
-                @{ Phase = 'managed-restart' },
+                @{ Phase = 'managed'; ExternalRelay = $true; Config = @{ mode = 'managed'; sshTarget = "ssh://imp-fixture@127.0.0.1:$Port" } },
+                @{ Phase = 'managed-structured'; ExternalRelay = $true; Config = @{ mode = 'local' } },
+                # A disk-only startup with a saved Managed login preserves the existing adoption behavior.
+                @{ Phase = 'managed-restart'; ExternalRelay = $true; Config = @{
+                    mode = 'managed'; sshDestination = @{ host = '127.0.0.1'; username = 'imp-fixture'; port = $Port }
+                } },
                 @{ Phase = 'external'; Config = @{ mode = 'external' } },
                 @{ Phase = 'switch'; Config = @{ mode = 'local' }; ExternalRelay = $true },
                 @{ Phase = 'direct'; Config = @{ mode = 'direct'; remoteUrl = "wss://127.0.0.1:$Port/state"; pairingToken = ('A' * 43) } },
@@ -614,7 +693,6 @@ if ($CheckConnectionUi) {
                 @{ Phase = 'code-restart' },
                 @{ Phase = 'legacy'; Config = @{} },
                 @{ Phase = 'invalid' })) {
-            if ($Case.Phase -eq 'managed-restart' -and $FailedPhases -contains 'managed-structured') { continue }
             if ($Case.Phase -eq 'code-restart' -and $FailedPhases -contains 'code') { continue }
             if ($null -ne $Case.Config) {
                 [IO.File]::WriteAllText($TunnelConfig, ($Case.Config | ConvertTo-Json))
@@ -633,7 +711,7 @@ if ($CheckConnectionUi) {
                     if ($Case.Phase -like 'code*') { $script:CodePhaseRan = $true }
                     Invoke-ConnectionUi $App $Case.Phase $Port
                 } catch [IO.InvalidDataException] {
-                    # Local depends on deferral's save; the structured restart depends on its save.
+                    # Local depends on deferral's save; code-restart depends on its save.
                     # Independent phases still report UI failures without absorbing launch or cleanup errors.
                     if ($Case.Phase -eq 'deferred') { throw }
                     $FailedPhases += $Case.Phase
@@ -645,11 +723,11 @@ if ($CheckConnectionUi) {
                 if ($Relay -and @(Get-NetTCPConnection -State Listen -LocalPort 8789 -ErrorAction SilentlyContinue).OwningProcess -notcontains $Relay.ListenerPid) {
                     throw 'Switching connections stopped the external endpoint'
                 }
-                if ($Case.Phase -in 'managed', 'managed-restart') {
-                    if (!(Select-String -Path $Log -Pattern '^imp: owned SSH pid=' -Quiet)) {
-                        throw 'Saved Managed route did not start its owned SSH process'
-                    }
-                } else { Assert-NoManagedRuntime $Log }
+                Assert-NoManagedRuntime $Log
+                if ($Case.Phase -in 'managed', 'managed-restart' -and
+                    !(Select-String -Path $Log -Pattern '^imp: using existing Imp relay on 127\.0\.0\.1:8789$' -Quiet)) {
+                    throw 'Saved Managed startup did not adopt the independent relay'
+                }
                 switch ($Case.Phase) {
                     'deferred' {
                         if ((Get-Content $TunnelConfig -Raw | ConvertFrom-Json).mode -ne 'local') {
@@ -682,7 +760,10 @@ if ($CheckConnectionUi) {
             if (!$App.HasExited) { throw 'Installed desktop is still running after cleanup' }
         }
         if ($FailedPhases) { throw "Installed connection UI assertions failed: $($FailedPhases -join ', ')" }
-        if ($CheckManagedDiagnostic) { Test-InstalledManagedDiagnostic $Port }
+        if ($CheckManagedDiagnostic) {
+            Test-InstalledManagedDiagnostic $Port
+            Test-InstalledManagedRoundTrip $Port
+        }
     } finally {
         $Blocked.Dispose()
     }

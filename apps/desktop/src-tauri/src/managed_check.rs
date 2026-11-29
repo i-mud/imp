@@ -1,4 +1,5 @@
 //! Owns the explicit one-shot Managed SSH diagnostic, not the gameplay tunnel.
+//! Shares the gameplay retirement fault with the tunnel supervisor for admission.
 
 #[path = "managed_check/process.rs"]
 pub(crate) mod process;
@@ -38,6 +39,7 @@ pub(crate) enum CheckResult {
     ConnectionFailed,
     Busy,
     RetirementUnconfirmed,
+    GameplayRetirementUnconfirmed,
 }
 
 pub(crate) type CheckOutcome = Result<CheckResult, RetirementEvidence>;
@@ -59,6 +61,7 @@ pub(crate) enum RetirementEvidence {
 #[derive(Default)]
 pub(crate) struct ManagedCheck {
     state: Mutex<State>,
+    gameplay_fault: Arc<AtomicBool>,
     cancelled: AtomicBool,
     retired: Condvar,
 }
@@ -125,13 +128,25 @@ impl ShutdownOutcome {
 pub(crate) struct CheckState {
     check_active: bool,
     restart_required: bool,
+    gameplay_restart_required: bool,
 }
 
 impl ManagedCheck {
+    pub(crate) fn gameplay_fault_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.gameplay_fault)
+    }
+
+    pub(crate) fn gameplay_fault(&self) -> bool {
+        self.gameplay_fault.load(Ordering::Acquire)
+    }
+
     fn admit(self: &Arc<Self>, id: u64) -> Result<ActiveCheck, CheckResult> {
         let mut state = self.state.lock();
         if state.retirement_fault.is_some() {
             return Err(CheckResult::RetirementUnconfirmed);
+        }
+        if self.gameplay_fault() {
+            return Err(CheckResult::GameplayRetirementUnconfirmed);
         }
         if !(1..=MAX_REQUEST_ID).contains(&id) {
             return Err(CheckResult::InvalidDestination);
@@ -152,6 +167,9 @@ impl ManagedCheck {
         let mut state = self.state.lock();
         if state.retirement_fault.is_some() {
             return Err("retirement_unconfirmed");
+        }
+        if self.gameplay_fault() {
+            return Err("gameplay_retirement_unconfirmed");
         }
         if state.shutdown_deadline.is_some() {
             return Err("Imp is closing. Reopen it before saving connection settings.");
@@ -194,10 +212,13 @@ impl ManagedCheck {
         }
     }
 
+    pub(crate) fn shutdown_deadline(&self) -> Instant {
+        self.state.lock().shutdown_deadline.expect("shutdown began")
+    }
+
     pub(crate) fn shutdown(&self) -> ShutdownOutcome {
         self.begin_shutdown();
-        let deadline = self.state.lock().shutdown_deadline.unwrap();
-        self.shutdown_until(deadline)
+        self.shutdown_until(self.shutdown_deadline())
     }
 
     fn shutdown_until(&self, deadline: Instant) -> ShutdownOutcome {
@@ -228,6 +249,7 @@ impl ManagedCheck {
         CheckState {
             check_active: state.active.is_some(),
             restart_required: state.retirement_fault.is_some(),
+            gameplay_restart_required: self.gameplay_fault(),
         }
     }
 
@@ -250,11 +272,20 @@ impl ManagedCheck {
 pub(crate) struct SaveReservation(Arc<ManagedCheck>);
 
 impl SaveReservation {
-    /// Decides activation under the same lock that sets the shutdown deadline.
-    /// A win may commit without this lock; shutdown waits on the reservation
-    /// up to its existing deadline, not on the running-route assignment.
+    /// Avoids beginning retirement after admission closes.
     pub(crate) fn allows_activation(&self) -> bool {
-        self.0.state.lock().shutdown_deadline.is_none()
+        self.0.state.lock().shutdown_deadline.is_none() && !self.0.gameplay_fault()
+    }
+
+    /// Orders route publication and launch against shutdown. The callback must
+    /// not wait or perform I/O while holding the admission lock.
+    pub(crate) fn commit_if_open<T>(&self, commit: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.state.lock();
+        if state.shutdown_deadline.is_none() && !self.0.gameplay_fault() {
+            Some(commit())
+        } else {
+            None
+        }
     }
 }
 
@@ -634,6 +665,7 @@ mod tests {
         let idle = CheckState {
             check_active: false,
             restart_required: false,
+            gameplay_restart_required: false,
         };
         assert_eq!(check.settled_state(Instant::now()), idle);
         let mut active = check.admit(1).unwrap();
@@ -663,12 +695,49 @@ mod tests {
     }
 
     #[test]
+    fn gameplay_fault_is_distinct_and_blocks_checks_saves_and_reserved_commits() {
+        let check = Arc::new(ManagedCheck::default());
+        let saving = check.reserve_save().unwrap();
+        assert_eq!(saving.commit_if_open(|| 7), Some(7));
+        check.gameplay_fault_flag().store(true, Ordering::Release);
+        assert!(check.gameplay_fault());
+        assert!(!saving.allows_activation());
+        assert_eq!(
+            saving.commit_if_open(|| panic!("committed after fault")),
+            None::<()>
+        );
+        assert_eq!(
+            check.admit(1).err(),
+            Some(CheckResult::GameplayRetirementUnconfirmed)
+        );
+        assert_eq!(
+            check.reserve_save().err(),
+            Some("gameplay_retirement_unconfirmed")
+        );
+        assert_eq!(
+            check.settled_state(Instant::now()),
+            CheckState {
+                check_active: false,
+                restart_required: false,
+                gameplay_restart_required: true,
+            }
+        );
+    }
+
+    #[test]
     fn an_admitted_save_learns_that_exit_began() {
         let check = Arc::new(ManagedCheck::default());
         let saving = check.reserve_save().unwrap();
         assert!(saving.allows_activation());
         assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
+        let deadline = check.shutdown_deadline();
         assert!(!saving.allows_activation());
+        assert_eq!(
+            saving.commit_if_open(|| panic!("committed after exit")),
+            None::<()>
+        );
+        assert_eq!(check.begin_shutdown(), ExitReadiness::Waiting);
+        assert_eq!(check.shutdown_deadline(), deadline);
         assert!(check.reserve_save().is_err());
         drop(saving);
         assert_eq!(check.shutdown(), ShutdownOutcome::Retired);

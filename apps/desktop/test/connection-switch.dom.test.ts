@@ -63,6 +63,13 @@ const EXTERNAL: ConnectionSettings = {
   remoteUrl: '',
   hasPairingToken: false,
 };
+const MANAGED_CONFIG: RuntimeConnectionConfig = {
+  mode: 'local',
+  stateUrl: 'ws://127.0.0.1:8789/state',
+  authenticationToken: null,
+  managedGameplay: true,
+};
+const MANAGED: ConnectionSettings = { ...EXTERNAL, mode: 'managed', sshTarget: 'avatar' };
 const DIRECT_CONFIG: RuntimeConnectionConfig = {
   mode: 'direct',
   stateUrl: DIRECT.remoteUrl,
@@ -103,13 +110,16 @@ function serve(
   config: RuntimeConnectionConfig,
   running: ConnectionSettings | null,
   save: (args: Record<string, unknown>) => Promise<SaveOutcome> | SaveOutcome,
+  generation = 5,
 ): void {
   native.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
       case 'connection_config':
-        return { ...config, generation: 5 };
+        return { ...config, generation };
       case 'connection_settings':
         return { running, saved: running, pendingRestart: false };
+      case 'managed_gameplay_ready':
+        return args?.generation === generation;
       case 'tunnel_status':
         return { diagnostic: 'external' };
       case 'save_connection_settings':
@@ -315,11 +325,18 @@ it('refuses Save and connect while an action is pending and saves nothing', asyn
   expect(action.send).toHaveBeenCalledTimes(2);
 });
 
-it.each(['lost reply', 'stale page', 'failed reload'] as const)(
+it.each(['lost reply', 'stale page', 'failed reload', 'saved not activated'] as const)(
   'never resumes the old consumer after a %s',
   async (failure) => {
     serve(DIRECT_CONFIG, DIRECT, () => {
       if (failure === 'lost reply') throw new Error('IPC reply lost');
+      if (failure === 'saved not activated') {
+        return {
+          outcome: 'saved_not_activated',
+          settings: { running: null, saved: EXTERNAL, pendingRestart: true },
+          error: 'replacement_unavailable',
+        };
+      }
       return failure === 'stale page'
         ? { outcome: 'stale' }
         : { outcome: 'activated', settings: { running: EXTERNAL, saved: EXTERNAL, pendingRestart: false } };
@@ -340,13 +357,24 @@ it.each(['lost reply', 'stale page', 'failed reload'] as const)(
     expect(state.close).toHaveBeenCalledOnce();
     expect(sockets).toEqual([state]);
     expect(submitButton()?.disabled).toBe(true);
-    expect(alertText()).toBe(
-      failure === 'failed reload' ? 'Imp could not reload the HUD. Quit and reopen Imp.' : undefined,
+    const expectedMessage =
+      failure === 'failed reload'
+        ? 'Imp could not reload the HUD. Quit and reopen Imp.'
+        : failure === 'saved not activated'
+          ? 'The saved connection could not start. Quit and reopen Imp to use the saved connection.'
+          : undefined;
+    expect(alertText()).toBe(expectedMessage);
+    flushSync(() =>
+      document
+        .querySelector('.connection-dialog form')!
+        .dispatchEvent(new Event('submit', { cancelable: true })),
     );
+    await settle();
+    expect(saves()).toHaveLength(1);
   },
 );
 
-it('retires the old consumer on stale even when the request could only save for restart', async () => {
+it('retires the old consumer on stale even when an equivalent save did not pause it first', async () => {
   serve(
     { mode: 'local', stateUrl: 'ws://127.0.0.1:8789/state', authenticationToken: null },
     EXTERNAL,
@@ -356,62 +384,105 @@ it('retires the old consumer on stale even when the request could only save for 
   const state = sockets[0]!;
   connectState(state, 'External');
   await openManager();
-  await click('input[name="remote-method"][value="managed"]');
-  await click('button[name="ssh-representation"]');
-  await input('ssh-target', 'avatar');
   await click('.connection-dialog button[type="submit"]');
   await vi.waitFor(() => expect(native.reload).toHaveBeenCalledOnce());
 
   expect(saves()).toEqual([
-    [
-      'save_connection_settings',
-      { generation: 5, connect: false, update: { mode: 'managed', sshTarget: 'avatar' } },
-    ],
+    ['save_connection_settings', { generation: 5, connect: false, update: { mode: 'external' } }],
   ]);
   expect(state.close).toHaveBeenCalledOnce();
   expect(sockets).toEqual([state]);
 });
 
-it('keeps consumers running for saves that cannot switch the route live', async () => {
-  let outcome: SaveOutcome = {
-    outcome: 'unchanged',
-    settings: { running: EXTERNAL, saved: EXTERNAL, pendingRestart: false },
-  };
-  serve(
-    { mode: 'local', stateUrl: 'ws://127.0.0.1:8789/state', authenticationToken: null },
-    EXTERNAL,
-    () => outcome,
-  );
-  await boot();
-  const state = sockets[0]!;
+it.each(['restart_required', 'unchanged'] as const)(
+  'retires the page on %s with an unconfirmed gameplay retirement',
+  async (outcome) => {
+    const paused = outcome === 'restart_required';
+    const committed = Promise.withResolvers<SaveOutcome>();
+    serve(
+      paused
+        ? DIRECT_CONFIG
+        : { mode: 'local', stateUrl: MANAGED_CONFIG.stateUrl, authenticationToken: null },
+      paused ? DIRECT : EXTERNAL,
+      () => committed.promise,
+    );
+    await boot();
+    const state = sockets[0]!;
+    let closesAtReload = 0;
+    native.reload.mockImplementation(() => {
+      closesAtReload = state.close.mock.calls.length;
+    });
 
-  await openManager();
-  await click('.connection-dialog button[type="submit"]');
-  await vi.waitFor(() => expect(document.querySelector('.saved-message')).not.toBeNull());
-  expect(document.querySelector('.saved-message')?.textContent).toContain(
-    'Saved. Imp is already using this connection.',
-  );
-  // A server login needs a restart, so the running consumer is never paused for it.
-  outcome = {
-    outcome: 'restart_required',
-    settings: {
-      running: EXTERNAL,
-      saved: { ...EXTERNAL, mode: 'managed', sshTarget: 'avatar' },
-      pendingRestart: true,
+    await openManager();
+    if (paused) await saveExternalFromDirect();
+    else await click('.connection-dialog button[type="submit"]');
+    expect(saves().map(([, args]) => args.connect)).toEqual([paused]);
+    expect(state.close).toHaveBeenCalledTimes(paused ? 1 : 0);
+
+    const routeIssue = 'gameplay_retirement_unconfirmed';
+    committed.resolve({
+      outcome,
+      settings: { running: null, saved: EXTERNAL, pendingRestart: paused, routeIssue },
+    });
+    await committed.promise;
+    await settle();
+    expect(native.reload).toHaveBeenCalledOnce();
+    expect(closesAtReload).toBe(1);
+    expect(sockets).toEqual([state]);
+    expect(submitButton()?.disabled).toBe(true);
+
+    await unmount(app!);
+    serve(
+      { mode: 'unavailable', stateUrl: null, authenticationToken: null, routeIssue },
+      null,
+      () => {
+        throw new Error('Unexpected save');
+      },
+      6,
+    );
+    await boot();
+    expect(sockets).toEqual([state]);
+    expect(document.body.textContent).toContain(
+      'Imp could not confirm that the previous SSH tunnel stopped.',
+    );
+  },
+);
+
+it.each([
+  ['External', EXTERNAL, { mode: 'local', stateUrl: MANAGED_CONFIG.stateUrl, authenticationToken: null }],
+  ['Managed alias', MANAGED, MANAGED_CONFIG],
+  [
+    'Managed server',
+    {
+      ...MANAGED,
+      sshTarget: '',
+      sshDestination: { host: 'mud.fixture.invalid', username: 'player', port: 2222 },
     },
-  };
-  await click('input[name="remote-method"][value="managed"]');
-  await click('button[name="ssh-representation"]');
-  await input('ssh-target', 'avatar');
-  await click('.connection-dialog button[type="submit"]');
-  await vi.waitFor(() =>
-    expect(document.querySelector('.saved-message')?.textContent).toContain('Saved, but not in use yet.'),
-  );
-  expect(saves().map(([, args]) => args.connect)).toEqual([false, false]);
-  expect(sockets).toEqual([state]);
-  expect(state.close).not.toHaveBeenCalled();
-  expect(native.reload).not.toHaveBeenCalled();
-});
+    MANAGED_CONFIG,
+  ],
+] satisfies [string, ConnectionSettings, RuntimeConnectionConfig][])(
+  'does not suspend the %s consumer for an equivalent save',
+  async (_, running, config) => {
+    serve(config, running, () => ({
+      outcome: 'unchanged',
+      settings: { running, saved: running, pendingRestart: false },
+    }));
+    await boot();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const state = sockets[0]!;
+
+    await openManager();
+    await click('.connection-dialog button[type="submit"]');
+    await vi.waitFor(() => expect(document.querySelector('.saved-message')).not.toBeNull());
+    expect(document.querySelector('.saved-message')?.textContent).toContain(
+      'Saved. Imp is already using this connection.',
+    );
+    expect(saves().map(([, args]) => args.connect)).toEqual([false]);
+    expect(sockets).toEqual([state]);
+    expect(state.close).not.toHaveBeenCalled();
+    expect(native.reload).not.toHaveBeenCalled();
+  },
+);
 
 it('briefly reconnects the same Direct route when an equivalent save has to be confirmed natively', async () => {
   serve(DIRECT_CONFIG, DIRECT, () => ({
@@ -486,7 +557,112 @@ it('connects a first Local setup by replacing the page instead of asking for a r
   expect(sockets).toHaveLength(0);
 });
 
-// Last: the native fault is an app-lifetime latch in this module instance.
+it('checks readiness on Managed reconnect and on each action, without replaying across a live switch', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const denied = Promise.withResolvers<boolean>();
+  const actionGate = Promise.withResolvers<boolean>();
+  const readiness = vi
+    .fn()
+    .mockReturnValueOnce(denied.promise)
+    .mockResolvedValueOnce(true)
+    .mockReturnValueOnce(actionGate.promise);
+  serve(MANAGED_CONFIG, MANAGED, () => ({
+    outcome: 'activated',
+    settings: { running: EXTERNAL, saved: EXTERNAL, pendingRestart: false },
+  }));
+  const invoke = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+    command === 'managed_gameplay_ready' ? readiness(args) : invoke(command, args),
+  );
+  await boot();
+  expect(readiness).toHaveBeenCalledExactlyOnceWith({ generation: 5 });
+  expect(sockets).toHaveLength(0);
+  denied.resolve(false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sockets).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(readiness).toHaveBeenCalledTimes(2);
+  const state = sockets[0]!;
+  expect(state.url).toBe(MANAGED_CONFIG.stateUrl);
+  connectState(state, 'Managed');
+  await click('button[aria-label="Look"]');
+  expect(readiness).toHaveBeenCalledTimes(3);
+  expect(sockets).toEqual([state]);
+
+  await openManager();
+  await chooseExternal();
+  await click('.connection-dialog button[type="submit"]');
+  expect(saves()).toHaveLength(0);
+  expect(alertText()).toBe('Wait for the current action to finish, then save again.');
+  expect(state.close).not.toHaveBeenCalled();
+  actionGate.resolve(false);
+  await vi.advanceTimersByTimeAsync(0);
+  await click('.connection-dialog button[type="submit"]');
+  await vi.waitFor(() => expect(native.reload).toHaveBeenCalledOnce());
+  expect(state.close).toHaveBeenCalledOnce();
+  expect(saves()).toEqual([
+    ['save_connection_settings', { generation: 5, connect: true, update: { mode: 'external' } }],
+  ]);
+  expect(sockets).toEqual([state]);
+
+  await unmount(app!);
+  serve(
+    { mode: 'local', stateUrl: MANAGED_CONFIG.stateUrl, authenticationToken: null },
+    EXTERNAL,
+    () => {
+      throw new Error('Unexpected save');
+    },
+    6,
+  );
+  await boot();
+  expect(sockets).toHaveLength(2);
+  snapshot(state, 'Retired', 2);
+  expect(document.body.textContent).not.toContain('Retired');
+  await click('button[aria-label="Look"]');
+  expect(document.querySelector('.action-feedback')?.textContent).toBe('No current MUD game context.');
+  expect(sockets).toHaveLength(2);
+  expect(readiness).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ['managed_port_occupied', 'The local SSH forwarding port (8789) is in use.', false],
+  ['gameplay_retirement_unconfirmed', 'Imp could not confirm that the previous SSH tunnel stopped.', true],
+  ['replacement_unavailable', 'The saved connection could not start.', false],
+] as const)(
+  'shows an unavailable route with %s and never opens its Managed port',
+  async (issue, message, blocked) => {
+    serve(
+      {
+        mode: 'unavailable',
+        stateUrl: null,
+        authenticationToken: null,
+        managedGameplay: true,
+        routeIssue: issue,
+      },
+      null,
+      () => {
+        throw new Error('Unexpected save');
+      },
+    );
+    const invoke = native.invoke.getMockImplementation()!;
+    native.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+      command === 'connection_settings'
+        ? { running: null, saved: MANAGED, pendingRestart: true, routeIssue: issue }
+        : invoke(command, args),
+    );
+    await boot();
+    expect(sockets).toHaveLength(0);
+    expect(native.invoke).not.toHaveBeenCalledWith('managed_gameplay_ready', expect.anything());
+    expect(document.body.textContent).toContain(message);
+    await click('[data-connection-setup-trigger]');
+    await vi.waitFor(() => expect(alertText()).toContain(message));
+    expect(submitButton()?.disabled).toBe(blocked);
+    expect(
+      document.querySelector('button[name="check-managed-connection"]')?.getAttribute('aria-disabled'),
+    ).toBe(blocked ? 'true' : null);
+  },
+);
+
 it('restores a native retirement fault on a new page before it can check or save', async () => {
   serve(DIRECT_CONFIG, DIRECT, () => {
     throw new Error('a faulted page saved');
@@ -497,11 +673,13 @@ it('restores a native retirement fault on a new page before it can check or save
   );
   await restoreManagedCheckState();
   await boot();
+  expect(sockets.map((socket) => socket.url)).toEqual([DIRECT.remoteUrl]);
   const warning = document.querySelector('.connection-check-warning');
   expect(warning?.textContent).toContain('Quit and reopen Imp before checking or saving connections.');
 
   await openManager();
   expect(document.querySelector('#managed-check-restart-required')).not.toBeNull();
+  expect(document.querySelector('#connection-route-issue')).toBeNull();
   expect(submitButton()?.disabled).toBe(true);
   flushSync(() =>
     document

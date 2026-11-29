@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -179,6 +180,8 @@ const SETUP_TRIGGER = '[data-connection-setup-trigger]';
 const SAVED = 'Saved. Imp is already using this connection.';
 const SAVED_PENDING = 'Saved, but not in use yet. Restart Imp to use this connection.';
 const PENDING = 'Saved for next launch';
+const PORT_OCCUPIED =
+  'The local SSH forwarding port (8789) is in use. Stop the other tunnel or application, then try again.';
 const DEFERRED_HINT = 'Open Settings → Connection → Manage to set up a connection.';
 const LOCAL_STATE = 'ws://127.0.0.1:8787/state';
 const FORWARD_STATE = 'ws://127.0.0.1:8789/state';
@@ -1122,7 +1125,8 @@ async function codeNew() {
     ok(await storedIs(before), 'A failed save changed settings');
   }
   if (browser) {
-    // The controlled browser runs a Managed route, so the code is saved for restart.
+    // The controlled browser simulates an intact route that saved but did not activate.
+    // Installed phases below exercise live native outcomes.
     await save();
     await savedShows();
     await dialogShows(PENDING);
@@ -1193,7 +1197,7 @@ async function codeSaved() {
 
   await choose('client-location', 'local'); // Cancel keeps; confirmation removes.
   await save();
-  await dialogShows('Remove credentials and save');
+  await dialogShows('Remove credentials and connect');
   await assertFits();
   await screenshot(`${SHOT}-remove-confirmation.png`);
   await cancel();
@@ -1204,10 +1208,10 @@ async function codeSaved() {
   );
   await save();
   if (browser) {
-    await click(`${DIALOG} button`, 'Remove credentials and save');
+    await click(`${DIALOG} button`, 'Remove credentials and connect');
     await savedShows();
   } else {
-    const start = await saveAndConnect('Remove credentials and save');
+    const start = await saveAndConnect('Remove credentials and connect');
     await waitFor(() => socketsTo(LOCAL_STATE, start).length > 0, 'the Local consumer');
     ok(onlySocketsTo(LOCAL_STATE, start), 'Local contacted a removed Direct endpoint');
     await openManager();
@@ -1413,6 +1417,169 @@ const requestSwitchDuringAction = () =>
     return (await find(${J(`${DIALOG} [role="alert"]`)})).textContent.trim();
   })()`);
 
+async function managedRoundTrip() {
+  const { a, b, local } = JSON.parse(readFileSync(join(diagnosticFixture, 'ready.json'), 'utf8'));
+  const events = () => readFileSync(join(diagnosticFixture, 'events.log'), 'utf8').split(/\r?\n/);
+  const count = (line) => events().filter((event) => event === line).length;
+  const traffic = (event, expected = 1) =>
+    waitFor(() => count(event) === expected, `fixture evidence: ${event}`);
+  let contacted = false;
+  const heldPort = createServer((connection) => {
+    contacted = true;
+    connection.destroy();
+  });
+  const ports = {
+    a: { opens: 0, closes: 0 },
+    b: { opens: 0, closes: 0 },
+  };
+  const label = 'Managed fixture action';
+  const action = `button[aria-label=${J(label)}]`;
+  const dispatches = (backend) => {
+    const prefix = `${backend} ACTION `;
+    return events()
+      .filter((line) => line.startsWith(prefix))
+      .map((line) => JSON.parse(line.slice(prefix.length)));
+  };
+  const submitAction = async (backend, context) => {
+    await traffic(`${backend} CONSUMER READY`);
+    await click(action);
+    await waitFor(
+      async () => (await actionFeedback())?.startsWith(ACTION_COPY.forwarded),
+      'the forwarded Managed action',
+    );
+    const frames = dispatches(backend);
+    ok(
+      frames.length === 1 && frames[0].command === 'look' && isDeepStrictEqual(frames[0].context, context),
+      'Managed forwarded the wrong command or context',
+    );
+  };
+  const chooseManaged = async (target) => {
+    await choose('client-location', 'remote');
+    await choose('remote-method', 'managed');
+    await typeInto(SSH_HOST, target.host);
+    await typeInto(SSH_USER, target.username);
+    await typeInto(SSH_PORT, String(target.port));
+  };
+  const assertManaged = async ({ host, username, port }) => {
+    await summaryShows('In use', 'Server login', `${username}@${host}:${port}`);
+    await dialogLacks(PENDING);
+  };
+  const connectManaged = async (key, target, submit = saveAndConnect) => {
+    const { host, username, port } = target;
+    const start = await submit();
+    ok(configIs({ mode: 'managed', sshDestination: { host, username, port } }), 'Wrong Managed target saved');
+    await traffic(`${key.toUpperCase()} OPEN /state`, ++ports[key].opens);
+    await waitFor(() => socketsTo(FORWARD_STATE, start).length > 0, 'the installed Managed consumer');
+    ok(onlySocketsTo(FORWARD_STATE, start), 'Managed opened a consumer on another endpoint');
+  };
+  const retired = (key) => traffic(`${key.toUpperCase()} CLOSED /state`, ++ports[key].closes);
+
+  await openManager((await visible(SETUP_TRIGGER)) ? 'setup' : 'settings');
+  await summaryShows('In use', 'No connection configured');
+  ok(!existsSync(tunnelConfig) && network.created.length === 0, 'First use already had settings or traffic');
+  await chooseManaged(a);
+  await screenshot('managed-live-first-setup.png');
+  // An occupied port must neither adopt an unrelated listener nor write first-use settings.
+  const page = await pageId();
+  try {
+    await new Promise((resolve, reject) => {
+      heldPort.once('error', reject);
+      heldPort.listen(8789, '127.0.0.1', resolve);
+    });
+    await save();
+    await dialogShows(PORT_OCCUPIED);
+    await summaryShows('In use', 'No connection configured');
+    await dialogLacks(PENDING);
+    ok(
+      !existsSync(tunnelConfig) && (await pageId()) === page,
+      'A port conflict committed first-use settings',
+    );
+    ok(
+      heldPort.listening && !contacted && network.created.length === 0,
+      'First use contacted the foreign port',
+    );
+    await screenshot('managed-live-port-occupied.png');
+  } finally {
+    if (heldPort.listening) await new Promise((resolve) => heldPort.close(resolve));
+  }
+  await connectManaged('a', a);
+  await setView('expanded', 'dark');
+  await closeSettings();
+  await hudShows(a.name, a.hp);
+  await defineAction(label, 'look');
+  await submitAction('A', a.context);
+
+  await openManager();
+  await assertManaged(a);
+  await chooseManaged(b);
+  await connectManaged('b', b);
+  await retired('a');
+  // B accepted the consumer but has not sent its first state. A's context and feedback must be gone.
+  await bodyLacks(a.name);
+  await bodyLacks(b.name);
+  ok((await actionFeedback()) === '', 'The replacement reused action feedback');
+  await click(action);
+  await waitFor(
+    async () => (await actionFeedback())?.startsWith(ACTION_COPY['no-context']),
+    'a local action refusal while awaiting fresh Managed state',
+  );
+  ok(socketsTo('ws://127.0.0.1:8789/action').length === 1, 'An action went out before B supplied context');
+  appendFileSync(join(diagnosticFixture, 'commands.log'), 'release b\n');
+  await traffic('COMMAND release b');
+  await hudShows(b.name, b.hp);
+  await submitAction('B', b.context);
+  await openManager();
+  await assertManaged(b);
+  await screenshot('managed-live-target-switch.png');
+
+  await choose('client-location', 'local');
+  await saveAndConnect();
+  await retired('b');
+  ok(configIs({ mode: 'local' }), 'Managed → Local did not save Local');
+  await hudShows(local.name, local.hp);
+  await openManager();
+  await chooseManaged(a);
+  await connectManaged('a', a);
+  await hudShows(a.name, a.hp);
+
+  // An offline Direct endpoint still becomes the running route, without falling back to Managed.
+  await openManager();
+  await choose('remote-method', 'direct');
+  await showManual();
+  await typeInto(URL_FIELD, ENDPOINT_A);
+  await typeInto(TOKEN, TOKEN_A);
+  const direct = await saveAndConnect();
+  await retired('a');
+  await waitFor(() => socketsTo(ENDPOINT_A, direct).length > 0, 'the offline Direct consumer');
+  ok(onlySocketsTo(ENDPOINT_A, direct), 'Direct fell back to the retired Managed route');
+  await openManager();
+  await summaryShows('In use', 'Remote Imp credentials', ENDPOINT_A);
+  await chooseManaged(b);
+  await save();
+  await dialogShows('Remove credentials and connect');
+  await connectManaged('b', b, () => saveAndConnect('Remove credentials and connect'));
+  await hudShows(b.name, b.hp);
+
+  await openManager();
+  await chooseExternal();
+  await saveAndConnect();
+  await retired('b');
+  await openManager();
+  await summaryShows('In use', 'Own SSH tunnel');
+  await chooseManaged(a);
+  await connectManaged('a', a);
+  await hudShows(a.name, a.hp);
+  await openManager();
+  await choose('client-location', 'local');
+  await saveAndConnect();
+  await retired('a');
+  await hudShows(local.name, local.hp);
+  ok(
+    dispatches('A').length === 1 && dispatches('B').length === 1 && dispatches('L').length === 0,
+    'Actions were replayed or delivered to another backend',
+  );
+}
+
 const phases = {
   async first() {
     await openManager('setup');
@@ -1560,23 +1727,37 @@ const phases = {
     });
     await openManager();
     await screenshot('managed-ssh-alias.png');
+    const adopted = await liveSocketsTo(FORWARD_STATE);
     const page = await pageId();
     const running = network.created.length;
     await save(); // Unchanged.
     await dialogShows(SAVED);
     await dialogLacks(PENDING);
     ok(configIs(seeded), 'An unchanged save altered settings');
-    await typeInto(SSH, alternate); // Target change: saved for restart; the running target stays visible.
-    await save();
-    await dialogShows(SAVED_PENDING);
-    await dialogShows(PENDING);
-    await dialogShows(alternate);
-    await dialogShows(seeded.sshTarget);
-    ok(configIs({ mode: 'managed', sshTarget: alternate }), 'The target was not saved');
-    // Managed changes never replace the page or retarget the running forward's consumer.
-    ok((await pageId()) === page, 'A Managed save replaced the page');
-    ok(onlySocketsTo(FORWARD_STATE, running), 'A Managed save retargeted the running consumer');
-    await closeManager('footer', MANAGER_TRIGGER);
+    ok(
+      network.created.length === running && adopted.every((id) => !network.closed.has(id)),
+      'An equivalent Managed save interrupted the adopted consumer',
+    );
+    const before = rawConfig();
+    await typeInto(SSH, alternate);
+    await click(`${DIALOG} button[type="submit"]`, 'Save and connect');
+    await dialogShows(PORT_OCCUPIED);
+    await summaryShows('In use', 'Server login', seeded.sshTarget);
+    await dialogLacks(PENDING);
+    ok(bytesAre(before), 'An occupied port changed the saved alias');
+    ok((await pageId()) === page, 'A refused Managed save replaced the page');
+    await waitFor(() => adopted.every((id) => network.closed.has(id)), 'the suspended consumer to close');
+    const resumed = await liveSocketsTo(FORWARD_STATE);
+    ok(
+      resumed.length === 1 && !adopted.includes(resumed[0]) && onlySocketsTo(FORWARD_STATE, running),
+      'A refused Managed save did not resume only the adopted route',
+    );
+    // Switching away from an adopted forward retires Imp's consumer, not the independent relay.
+    await choose('client-location', 'local');
+    const start = await saveAndConnect();
+    await waitFor(() => resumed.every((id) => network.closed.has(id)), 'the adopted consumer to close');
+    await waitFor(() => socketsTo(LOCAL_STATE, start).length > 0, 'the Local consumer');
+    ok(configIs({ mode: 'local' }), 'Leaving the adopted connection did not save Local');
   },
 
   async 'managed-structured'() {
@@ -1608,17 +1789,20 @@ const phases = {
     const page = await pageId();
     const running = await liveSocketsTo(LOCAL_STATE);
     const saving = network.created.length;
-    await save();
-    await dialogShows(SAVED_PENDING);
+    await click(`${DIALOG} button[type="submit"]`, 'Save and connect');
+    await dialogShows(PORT_OCCUPIED);
     await summaryShows('In use', 'This computer');
-    await summaryShows(PENDING, 'Server login', DESTINATION_LABEL);
-    ok(configIs({ mode: 'managed', sshDestination: DESTINATION }), 'Server login was not saved');
-    ok(!Object.hasOwn(config(), 'sshTarget'), 'Server login was saved with a legacy SSH target');
-    // A server login waits for restart: the Local consumer keeps running on the same page.
-    ok((await pageId()) === page, 'A restart-only save replaced the page');
+    await dialogLacks(PENDING);
+    ok(bytesAre(before), 'A port conflict changed the saved Local route');
+    ok((await pageId()) === page, 'A refused Managed save replaced the page');
+    await waitFor(
+      () => running.every((id) => network.closed.has(id)),
+      'the suspended Local consumer to close',
+    );
+    const resumed = await liveSocketsTo(LOCAL_STATE);
     ok(
-      running.every((id) => !network.closed.has(id)) && socketsTo(LOCAL_STATE, saving).length === 0,
-      'A restart-only save paused the running consumer',
+      resumed.length === 1 && !running.includes(resumed[0]) && onlySocketsTo(LOCAL_STATE, saving),
+      'A refused Managed save did not resume only the Local route',
     );
     await closeManager('footer', MANAGER_TRIGGER);
   },
@@ -1629,6 +1813,7 @@ const phases = {
       configIs({ mode: 'managed', sshDestination: DESTINATION }),
       'The saved server login did not survive restart',
     );
+    await liveSocketsTo(FORWARD_STATE);
     const check = async () => {
       await summaryShows('In use', 'Server login', DESTINATION_LABEL);
       await dialogLacks(PENDING);
@@ -1673,7 +1858,7 @@ const phases = {
       await assertNoSecrets(secrets);
       await choose('client-location', 'local'); // Removal needs confirmation.
       await save();
-      await dialogShows('Remove credentials and save');
+      await dialogShows('Remove credentials and connect');
       await assertFits();
       await cancel();
       await focusIs(`${DIALOG} button[type="submit"]`, 'Save after cancelling');
@@ -1728,7 +1913,7 @@ const phases = {
       'Cancelling removal changed settings',
     );
     await save();
-    before = await saveAndConnect('Remove credentials and save');
+    before = await saveAndConnect('Remove credentials and connect');
     const removed = config();
     ok(
       removed.mode === 'local' && !removed.pairingToken && !removed.remoteUrl,
@@ -1778,6 +1963,7 @@ const phases = {
   },
 
   'managed-diagnostic': installedManagedDiagnostic,
+  'managed-round-trip': managedRoundTrip,
   'browser-managed': browserManaged,
 
   async code() {
@@ -1806,8 +1992,12 @@ const phases = {
     await closeSettings();
     await hudShows('Browser Active Fixture', 67);
     ok(
-      await evaluate(`JSON.stringify(window.managedCheckFixture.sockets) === '["/state"]'`),
-      'Direct code entry opened or replaced a consumer',
+      await evaluate(`(() => {
+        const { sockets, closed, saves } = window.managedCheckFixture;
+        return sockets.length === 1 + saves && closed.length === saves &&
+          [...sockets, ...closed].every((path) => path === '/state');
+      })()`),
+      'A browser save failed to restore only the intact fixture consumer',
     );
   },
 
@@ -1904,12 +2094,12 @@ const phases = {
 const environment = browser ? 'Controlled Chromium' : 'Installed';
 try {
   if (!Object.hasOwn(phases, phase)) throw new Error(`Unknown phase ${phase}`);
-  const fresh = ['first', 'deferred', 'invalid'].includes(phase);
+  const fresh = ['first', 'deferred', 'invalid', 'managed-round-trip'].includes(phase);
   await cdp('Network.enable');
   if (browser) {
     await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setupManagedCheckBrowser})()` });
     await reloadPage();
-  } else if (phase !== 'managed-diagnostic') {
+  } else if (!['managed-diagnostic', 'managed-round-trip'].includes(phase)) {
     // Imp's own first navigation must commit first; reloading a pending navigation would cancel it.
     await waitFor(
       () =>
@@ -1917,7 +2107,6 @@ try {
       'the first Imp page',
     );
     // A fresh page booted after attaching makes every consumer and action socket of the phase observable.
-    // The Managed diagnostic keeps its first page: its fixture audits that exact consumer.
     await reloadPage();
   }
   if (!fresh) {

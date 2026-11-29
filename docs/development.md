@@ -237,12 +237,11 @@ its policy values on exit. Never enable debugging in the shipped binary.
 The UI phases exercise first use, deferral and relaunch, Local, both forms
 of External (explicit and legacy), Managed, Direct, invalid-file recovery,
 and the distinction between the running connection and edits saved for the
-next launch. Credential checks use synthetic tokens. Managed and Direct use
-a reserved loopback endpoint; the harness refuses SSH routing overrides. It
-requires the desktop-owned node on 8787 and refuses occupied 8787–8789,
-except for its own external relay. Except for the Managed diagnostic, each
-phase boots a fresh page after enabling the CDP Network domain, so it observes
-every WebView WebSocket the HUD opens or closes.
+next launch. Direct credential checks use synthetic tokens and reserved
+endpoints. The default phases require the desktop-owned node on 8787 and
+refuse occupied 8787–8789 except for the suite's isolated relay fixtures.
+Except for the Managed diagnostic, each phase boots a fresh page after enabling
+the CDP Network domain to observe the WebSockets the HUD opens and closes.
 
 Live switching is exercised without restarting the installed process:
 `deferred` connects first setup to Local, `local` switches to External,
@@ -250,16 +249,21 @@ Live switching is exercised without restarting the installed process:
 to Local, and `code`/`code-restart` connect pasted codes. Each must reload onto
 only the new route's sockets, close the old consumer, keep the same desktop
 process and the single desktop node, and show matching running and saved
-summaries. Managed phases must keep the page and its consumer. `switch` starts
-a production relay on 8789 as the player's own tunnel and two synthetic MUD
-clients that publish distinguishable characters with one shared context: it
+summaries. An equivalent Managed save keeps the page and its consumer. A
+definitive port conflict during a route change resumes only the previous
+route on the same page. `switch` starts a production relay on 8789 as the
+player's own tunnel and two synthetic MUD clients that publish
+distinguishable characters with one shared context: it
 refuses Save and connect while an action is held (writing nothing), switches
 Local to External and back, sends an action to each route once, keeps theme,
 layout, a saved action and alert, and checks that the external relay is
 still running afterwards. The Managed diagnostic additionally reloads the page
 during a held check and requires checks and saves to stay blocked until that
-check retires. Passing this gate is not evidence of remote authentication or
-live game data.
+check retires. `managed-round-trip` uses two isolated system OpenSSH servers
+and distinct relay contexts to verify authenticated Managed A-to-B activation
+and exact-context action delivery, plus transitions through Local, Direct
+and External. The isolated checks do not establish WAN reachability or live
+MUD game data.
 
 Direct connection codes have their own phases. `code` pastes a synthetic code
 (outer whitespace and CRLF included) on a Local desktop through the real

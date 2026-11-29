@@ -718,22 +718,25 @@ def authorize(root, permit, jump_target):
 
 
 @contextmanager
-def docker_server(root):
+def docker_server(root, *, jump=True, image=None):
     support = runpy.run_path(str(SCRIPTS / "run-guided-forward-fixture.py"))
     docker = support["docker"]
-    image = support["build_image"](SCRIPTS.parent / "services" / "relay")
+    if image is None:
+        image = support["build_image"](SCRIPTS.parent / "services" / "relay")
     name = "imp-managed-check-" + secrets.token_hex(8)
     docker("run", "--rm", "--init", "--detach", "--name", name,
            "--publish", f"{HOST}::{CONTAINER_PORT}", image, "sleep", "600")
     try:
         def permit(allowed):
             docker("exec", "-i", name, "sh", "-ec", "cat >/run/imp-authorized",
-                   data=authorize(root, allowed, CONTAINER_PORT).encode("ascii"))
+                   data=authorize(root, allowed, CONTAINER_PORT if jump else None).encode("ascii"))
 
         permit(True)
-        config = support["SERVER"].replace(
-            "PermitOpen 127.0.0.1:8787", f"PermitOpen {HOST}:8787 {HOST}:{CONTAINER_PORT}"
-        )
+        config = support["SERVER"]
+        if jump:
+            config = config.replace(
+                "PermitOpen 127.0.0.1:8787", f"PermitOpen {HOST}:8787 {HOST}:{CONTAINER_PORT}"
+            )
         docker("exec", "-i", name, "sh", "-ec", "cat >/run/imp-sshd.conf",
                data=config.encode("ascii"))
         docker("exec", name, "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "/run/imp-host")
@@ -798,7 +801,7 @@ def authorized_correction(root, login, file_id, **proof):
 
 
 @contextmanager
-def windows_server(root, startup):
+def windows_server(root, startup, *, listener=None):
     with startup.stage("tools"):
         client, server, generator = (openssh(name) for name in ("ssh", "sshd", "ssh-keygen"))
         if not all(tool.is_file() for tool in (client, server, generator)):
@@ -887,6 +890,8 @@ LogLevel DEBUG3
                 process = subprocess.Popen([server, "-D", "-e", "-f", config], env=ENV,
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
                 startup.wait_for_listener(port, process, "disposable Windows sshd")
+                if listener is not None:
+                    listener(process)
 
             def correct():
                 nonlocal fingerprint
@@ -1139,6 +1144,10 @@ def exercise(harness, root, server, startup=None):
                 probe.sendall(b"owned by fixture")
                 accepted.settimeout(3)
                 assert accepted.recv(64) == b"owned by fixture"
+                # This synthetic probe must not leave TIME_WAIT on the shared port
+                # before the next fixture verifies that it can bind there.
+                linger = "HH" if os.name == "nt" else "ii"
+                accepted.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger, 1, 0))
         case("legacy-alias", "live", mode="live", alias=True, explicit=False)
         # The jump key can reach only sshd; only the target key can reach the relay.
         case("foreground-proxy-jump", "live", mode="live", alias=True, explicit=False,
@@ -1178,24 +1187,25 @@ def exercise(harness, root, server, startup=None):
 
 
 @contextmanager
-def install_alias(root, username, port, startup):
+def install_alias(root, username, port, startup, *, config_bytes=None):
     with startup.stage("installed-alias"):
-        config, _ = ssh_config("installed", root, username, port, port, alias=True)
+        if config_bytes is None:
+            config, _ = ssh_config("installed", root, username, port, port, alias=True)
+            config_bytes = config.read_text(encoding="utf-8").replace(
+                f"Host {ALIAS}\n", f"Host {ALIAS} {HOST}\n", 1
+            ).encode("utf-8")
         folder = Path.home() / ".ssh"
         profile = folder / "config"
         if folder.is_symlink() or folder.is_junction():
             raise RuntimeError("refusing to use redirected SSH profile directory")
         existed = folder.exists()
         folder.mkdir(exist_ok=True)
-        alias_config = config.read_text(encoding="utf-8").replace(
-            f"Host {ALIAS}\n", f"Host {ALIAS} {HOST}\n", 1
-        ).encode("utf-8")
         with profile.open("xb") as file:
-            file.write(alias_config)
+            file.write(config_bytes)
     try:
         yield
     finally:
-        if profile.read_bytes() != alias_config:
+        if profile.read_bytes() != config_bytes:
             raise RuntimeError("SSH profile config changed during installed fixture")
         profile.unlink()
         if not existed:

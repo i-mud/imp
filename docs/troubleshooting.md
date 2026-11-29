@@ -79,12 +79,18 @@ ask the operator to check forwarding permission and the server's loopback relay.
 A timeout may also mean the path or login was slow. A stale, down, or missing
 feed is different from a login failure: see
 [Imp is connected but shows no character](#imp-is-connected-but-shows-no-character).
-If the check reports live but the HUD still isn't connected after Save and
-restart, check the [gameplay forward and desktop port](../deploy/ssh.md#troubleshooting).
+If the check reports live but the HUD still isn't connected after saving,
+check the [gameplay forward and desktop port](../deploy/ssh.md#troubleshooting).
 If Imp cannot confirm that the temporary SSH process stopped, **quit and
 reopen Imp** before checking or saving again. This is a local cleanup fault,
 not evidence that your server login failed. Your saved settings are unchanged.
 Reloading the HUD doesn't clear it: the warning stays until Imp restarts.
+
+If Imp cannot confirm that the previous **gameplay tunnel** stopped during a
+switch, the replacement doesn't start. The saved settings can differ from
+what was running. Quit and reopen Imp; reloading the HUD cannot clear this
+fault. If the port is occupied by another program or your own SSH tunnel,
+release it yourself before trying Managed SSH again.
 
 ## Imp is connected but shows no character
 
@@ -180,23 +186,21 @@ Reloading the HUD doesn't clear it: the warning stays until Imp restarts.
 
 ## Connection settings don't take effect
 
-- **Meaning:** **In use** is the running connection; **Saved for next launch**
-  appears only when a saved change still needs a restart. Published installers
-  up to v0.9.0 apply every saved change only after a restart. Source builds
-  after v0.9.0 apply Local, External SSH and Direct WSS at once with **Save
-  and connect**, but a server login (Managed SSH) change, or a change away
-  from a running server login, still waits for a restart. The published
-  v0.5.4 release shows only the saved selection. Closing the dialog doesn't
-  save or apply changes. **Check connection** doesn't save or apply changes
-  either.
+- **Meaning:** **In use** is the active route; **Saved for next launch**
+  means the saved settings aren't active. Published v0.10.0 applies Local,
+  External SSH and Direct WSS live, but changes involving Managed SSH
+  require a restart in that release. Source builds with Managed live
+  activation also support server-login switches with **Save and connect**,
+  unless the forwarding port is occupied or the previous tunnel cannot be
+  retired. Closing the dialog and **Check connection** do not save changes.
 - **Check and recover:** If the intended route is already saved for next
   launch, use **Quit Imp** in the Windows notification area and reopen Imp.
   Otherwise, choose the intended route in **Settings → Connection → Manage**
   and save it: select **Save and connect** where offered, or **Save** and then
   quit and reopen Imp. If Imp says to wait for the current action, let that
   action finish, then save again; nothing was saved. When switching away from
-  Direct, **Remove credentials and save** deletes the locally stored Direct URL
-  and token; **Cancel** preserves the saved configuration. Before confirming,
+  Direct, confirming removal deletes the locally stored URL and token;
+  **Cancel** preserves the saved configuration. Before confirming,
   make sure you can re-enter both if you intend to return to Direct. This
   doesn't revoke the token on the server.
 - **Stop:** If a change doesn't save, address the displayed validation or

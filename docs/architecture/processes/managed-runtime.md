@@ -261,20 +261,19 @@ configuration; Imp does not rewrite SSH configuration or construct proxy
 commands to enforce it. Independently persistent nested clients are outside
 the supported Unix runtime contract, not claimed contained.
 
-Managed mode classifies the `8789` consumer port as a usable Imp relay,
-unrelated listener, or free port. A usable existing relay is adopted and
+At application startup, Managed mode classifies the `8789` consumer port as a
+usable Imp relay, unrelated listener, or free port. A usable relay is adopted and
 monitored without ownership. If it disappears and the port becomes free, the
 same supervisor starts its own SSH child. An unrelated listener is left alone
 and reported unavailable. Feed states `down`, `stale`, and `live` are all valid
 relay health states and do not themselves trigger takeover.
 
-Both forms of Managed SSH retain this adoption behavior. Compatibility with
-the Imp health probe does not prove process ownership or SSH destination.
-The independently connecting renderer uses the port number, not proof of
-which process accepted a state or action stream. A port check while the child
-is alive is not an ownership assertion; the port can be reused after failure
-or teardown. No route is promoted to strict gameplay ownership by using
-structured settings.
+Both forms of Managed SSH retain startup adoption. A live-selected Managed
+supervisor instead waits for a free port and does not adopt a listener.
+Neither the health probe nor a reachable port while the child is alive proves
+which process accepted a state or action stream or which SSH destination it
+reaches. A free-port probe is not a reservation, and Windows can share a
+listener address. Structured settings do not change those limits.
 
 External mode also consumes `127.0.0.1:8789`, but Imp owns no SSH process in
 that mode. Local mode consumes the desktop node directly on `8787`. Direct WSS
@@ -314,7 +313,7 @@ the fault, and waits for a check started by the page it replaced, through
 `managed_check_state`; no page can clear the fault.
 Isolation from `8789` means a successful check says nothing about whether
 the Managed gameplay forward can bind or which endpoint state and actions
-will reach after restart.
+will reach after activation.
 
 `forwarding_unavailable` requires a forwarding refusal attributable to the
 owned OpenSSH client. A missing relay doesn't necessarily produce that
@@ -351,11 +350,11 @@ never both. A mixed form on disk, or both populated in the settings IPC, is
 invalid. A legacy target is not parsed or migrated to structured fields.
 Direct requires the strict `wss:` endpoint plus a canonical 256-bit pairing
 token. Switching away from Direct removes the stored Direct URL and credential.
-mode is Direct and a token exists, the connection dialog requires an inline
-confirmation before submitting a mode-away save. Cancel preserves the saved
-configuration and pending edits without submitting; Close and Escape never
-confirm. Changing the destination mode or SSH login details, or a failed save,
-requires fresh confirmation. Returning to Direct requires the URL and token;
+When the saved mode is Direct and a token exists, the connection dialog
+requires an inline confirmation before submitting a mode-away save. Cancel
+preserves the saved configuration and pending edits without submitting; Close
+and Escape never confirm. Changing the destination mode or SSH login details,
+or a failed save, requires fresh confirmation. Returning to Direct requires the URL and token;
 if the token is unavailable, deliberate server-side rotation obtains a new one.
 This renderer warning does not change native validation or canonical deletion.
 
@@ -375,32 +374,52 @@ configuration intact. An invalid or unreadable configuration is not writable
 through the manager. Dismissing first-use setup writes only a HUD preference,
 not connection settings.
 
-Native setup selects the startup route and constructs its supervisors. The
-running route then lives in `ConnectionConfigStore`, behind the same lock as
-saves and page boots, and the renderer derives its state and action consumers
-only from it, through the page boot tuple, never from mutable saved settings.
-One save-and-connect transaction persists the exact validated update and, when
-the page asked to connect, makes that configuration the running route if
-neither it nor the running route is Managed SSH. Local, External and Direct
-own no SSH process, so this changes only the running tuple and the inactive
-tunnel diagnostic; the node, gateway and any Managed SSH supervisor keep
-running. Any change to or from Managed SSH is saved for the next start and
-keeps the running route and its supervisor. Activation retires the page that
-requested it, a boot during a save waits for its outcome, and a request from a
-superseded page is reported stale without being written. Admission reuses the
-save reservation, so it waits for no check and is refused during a check,
-after a retirement fault, or once exit began; exit that starts after admission
-lets the save finish but declines its activation. Lock order is the store,
-then admission state, then tunnel status; a reservation is a token, not a held
-lock, and no blocking process work runs under either lock.
+Native setup selects the startup route and constructs its supervisors.
+`ConnectionConfigStore` owns the running selection and the selected tunnel
+supervisor. A page receives its consumer configuration only through the
+native boot tuple. A superseded generation is `stale` before save admission
+and cannot write anything. A current page reserves the transition and save
+admission; a check in progress, a retirement fault or shutdown can refuse
+admission. Other saves are refused and page boots wait for settlement.
+
+Save and connect validates and persists one exact candidate and activates
+that same candidate, including when switching into, out of, or between
+Managed SSH routes. For a changed route into Managed, a bind probe on `8789`
+preflights the candidate before writing. An occupied port is refused unless
+the outgoing Managed supervisor reports its own forward live. Cutover
+revokes the old generation and running selection before stopping anything.
+Only the outgoing Managed supervisor is retired, and retirement must be
+confirmed before proceeding. External forwards, adopted listeners, the
+local node and the producer-side gateway are left alone. A Managed
+replacement rechecks the port after cutover and prepares a worker behind a
+launch gate; the gate admits no SSH process until the final commit.
+
+The store lock precedes the check/save admission lock when both are needed;
+neither is held for disk I/O, port probes, retirement or worker preparation.
+The final commit installs the replacement supervisor, releases its gate and
+publishes the running selection before a page can boot on it. Shutdown
+closes admission before signalling the selected supervisor. It waits for
+the check or save only until the common six-second deadline; the Managed
+join has at most the time remaining, capped at four seconds. An already
+admitted process create can race the stop within its native containment.
+
+A pre-cutover refusal does not write. Equivalent routes save as `unchanged`
+without replacing the page or supervisor; a save without live activation,
+including when exit wins before cutover, can leave the candidate
+`restart_required` while the old route remains selected. Once the old route
+is revoked, failure leaves the candidate saved but not activated, never
+resuming the old route. A gameplay retirement fault observed at the
+post-save activation decision also makes the save non-resumable. An offline
+replacement that activated stays selected; it does not fall back. See the
+[route and failure matrices](connection-lifecycle.md#live-route-replacement).
 
 ## Native desktop lifetime ownership
 
 The node and gateway share the desktop's `RuntimeOwner` and keep their
 bundled sidecar resolution and argv. Each Managed SSH attempt owns a
 separate native process tree; the one-shot Managed check has separate
-ownership. Managed SSH uses the same foreground/nonpersistent OpenSSH
-policy. Changes to Managed SSH settings still apply on next start.
+ownership. Managed SSH keeps the same foreground/nonpersistent policy when
+saving and connecting live.
 
 The spawn API accepts executable, argv, and stdout policy rather than silently
 discarding `std::process::Command` settings. Runtime children inherit cwd and
@@ -476,8 +495,9 @@ port watch or interruptible startup plus attempt cleanup. Unconfirmed
 retirement latches even after a late worker exit. The supervisor retains the
 thread or ownership evidence when available; a panicked worker may have
 already unwound its handles, which is not proof of retirement. A retired
-supervisor is not reusable. These ownership changes do not enable live
-settings activation or prove forwarding-port ownership or destination.
+supervisor is not reusable. A live replacement waits for an available
+forwarding port and cannot adopt an observed conflicting listener. See
+[live route replacement](connection-lifecycle.md#live-route-replacement).
 
 ## Failure boundaries
 

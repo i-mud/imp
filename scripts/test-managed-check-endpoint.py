@@ -4,20 +4,24 @@
 import argparse
 import asyncio
 import os
+import json
 import socket
 import time
+from dataclasses import asdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from secrets import token_hex
 
 from imp_relay.protocol import (
     Character,
     ConsumerReadyMessage,
+    DispatchMessage,
     GameState,
     RelayInfo,
     StateContext,
     Vital,
     decode_server_message,
     encode_consumer,
+    encode_consumer_result,
     encode_hello,
     encode_publish,
     encode_snapshot,
@@ -107,7 +111,11 @@ class ProductionEndpoint:
     def __init__(self, label, record):
         self.label = label
         self.record = record
-        self.name, self.hp = ("RunningFixture", 41) if label == "A" else ("DiagnosticFixture", 73)
+        self.name, self.hp = {
+            "A": ("RunningFixture", 41),
+            "B": ("DiagnosticFixture", 73),
+            "L": ("LocalFixture", 56),
+        }[label]
         self.context = StateContext(f"fixture_{label}", 1, 1)
         self.now = time.time()
         self.dispatched = 0
@@ -140,15 +148,59 @@ class ProductionEndpoint:
         self.dispatched += 1
         self.record(f"{self.label} DISPATCH")
 
+    async def open_consumer(self, socket_to):
+        consumer = await socket_to("action-consumer")
+        try:
+            await consumer.send(encode_consumer(self.context))
+            ready = decode_server_message(await consumer.recv())
+            assert ready.ok and isinstance(ready.value, ConsumerReadyMessage)
+            assert ready.value.context == self.context
+        except BaseException:
+            await consumer.close()
+            raise
+        return consumer
+
+    async def consume_actions(self, socket_to, consumer):
+        try:
+            while True:
+                self.record(f"{self.label} CONSUMER READY")
+                decoded = decode_server_message(await consumer.recv())
+                action = decoded.value
+                assert decoded.ok and isinstance(action, DispatchMessage)
+                assert action.context == self.context
+                self.record(f"{self.label} ACTION {json.dumps(asdict(action), separators=(',', ':'))}")
+                await consumer.send(encode_consumer_result(action.id, "forwarded"))
+                # The production action consumer registration covers one dispatch.
+                await consumer.wait_closed()
+                consumer = await self.open_consumer(socket_to)
+        finally:
+            await consumer.close()
+
+    async def control(self, command):
+        if command == "release":
+            self.relay.release.set()
+        elif command == "update":
+            await self.update()
+        else:
+            raise ValueError("unknown switch endpoint command")
+
+    def metadata(self):
+        return {"name": self.name, "hp": self.hp, "context": asdict(self.context)}
+
     @asynccontextmanager
-    async def listen(self, port, mode, *, gated):
+    async def switching(self, port, *, gated):
+        async with self.listen(port, "live", gated=gated, actions=True):
+            yield self.relay.port
+
+    @asynccontextmanager
+    async def listen(self, port, mode, *, gated, actions=False):
         relay = self.relay = ObservedRelay(port, self.label, lambda: self.now, self.record)
         await relay.start()
         try:
             async with AsyncExitStack() as stack:
                 def socket_to(route):
                     return connect(
-                        f"ws://{HOST}:{port}/{route}", proxy=None, close_timeout=1,
+                        f"ws://{HOST}:{relay.port}/{route}", proxy=None, close_timeout=1,
                         additional_headers={"X-Imp-Fixture": relay.marker},
                     )
 
@@ -156,12 +208,11 @@ class ProductionEndpoint:
                 await self.producer.send(encode_select(self.context, state(self.name, self.hp - 1)))
                 await relay.published.wait()
                 await self.publish()
-                consumer = await stack.enter_async_context(socket_to("action-consumer"))
-                await consumer.send(encode_consumer(self.context))
-                ready = decode_server_message(await consumer.recv())
-                assert ready.ok and isinstance(ready.value, ConsumerReadyMessage)
-                assert ready.value.context == self.context
-                watcher = asyncio.create_task(audit_messages(consumer, self.dispatch))
+                consumer = await self.open_consumer(socket_to)
+                watcher = asyncio.create_task(
+                    self.consume_actions(socket_to, consumer) if actions
+                    else audit_messages(consumer, self.dispatch)
+                )
                 try:
                     # Stale advances the injected clock; down actually disconnects the producer.
                     if mode == "stale":
@@ -178,9 +229,14 @@ class ProductionEndpoint:
                     self.record(f"{self.label} FIXTURE READY {health['feed']} retained=2")
                     yield
                 finally:
+                    if actions:
+                        watcher.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await watcher
                     await consumer.close()
-                    await watcher
-                    assert self.dispatched == 0, "diagnostic dispatched to the real action consumer"
+                    if not actions:
+                        await watcher
+                        assert self.dispatched == 0, "diagnostic dispatched to the real action consumer"
         finally:
             await relay.close()
 
@@ -244,7 +300,23 @@ async def invalid_peer(mode, port, record):
                 yield
 
 
+async def switch_endpoint(label):
+    relay = ProductionEndpoint(label, lambda event, connection=None: print(event, flush=True))
+    async with relay.switching(8787, gated=(label == "B")):
+        print("READY 8787", flush=True)
+        while command := (await asyncio.to_thread(input)).strip():
+            if command == "stop":
+                return
+            await relay.control(command)
+            print(f"COMMAND {command} {label.lower()}", flush=True)
+        raise ValueError("empty switch endpoint command")
+
+
 async def main(mode):
+    if mode in ("switch-a", "switch-b"):
+        await switch_endpoint(mode[-1].upper())
+        return
+
     def record(event, connection=None):
         print(event, flush=True)
 

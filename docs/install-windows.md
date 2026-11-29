@@ -44,13 +44,16 @@ one. Closing the dialog does not save anything.
 Published installers up to v0.9.0 apply a change only after a restart: select
 **Save**, choose **Quit Imp** in the tray, then reopen Imp.
 
-Source builds after v0.9.0 apply Local, External SSH and Direct WSS changes
-when you select **Save and connect**: the HUD reloads onto the new connection
-in the same Imp session, and its status shows whether that connection works.
-Imp refuses the change while an action is still being sent; wait for its
-result, then save again. Server login (Managed SSH) changes, including
-changes away from a running server login, are saved but still apply only
-after you quit and reopen Imp.
+Published v0.10.0 applies Local, External SSH and Direct WSS changes with
+**Save and connect**. Changes to or from a server login (Managed SSH) still
+require quitting and reopening Imp in that release.
+
+Source builds with Managed live activation use **Save and connect** for all
+four routes. The HUD reloads in the same Imp process and shows whether the
+selected connection works. Wait for any pending action before saving. When
+switching to a server login, stop another tunnel using port `8789` first.
+Imp never stops a tunnel you started. If Imp can't confirm that its own
+previous tunnel stopped, quit and reopen it to use the saved settings.
 
 **In use** shows which connection is active in this Imp session, not whether
 the connection is healthy. **Saved for next launch** appears only when
@@ -83,8 +86,8 @@ Use [Local for Mudlet on this Windows PC](quickstart/mudlet-windows.md).
 Choose **On another computer or server → Use my server login**.
 
 Follow [Managed SSH](../deploy/ssh.md#managed-ssh) to establish host trust,
-prepare your OpenSSH login, and check it. Use **Check connection** in v0.8.0
-or the terminal preflight with v0.7.0. Then save and restart Imp.
+prepare your OpenSSH login, and check it. **Check connection** is optional
+and does not verify the gameplay forward.
 
 ## External SSH
 

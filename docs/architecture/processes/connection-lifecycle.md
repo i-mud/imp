@@ -30,8 +30,8 @@ known values but must mark them as not fresh.
 An unconfigured or unavailable native consumer starts no connection
 lifecycle. The HUD can open connection settings without polling a relay or
 dispatching actions. Saving can replace the consumed route only through
-[live route replacement](#live-route-replacement); Managed SSH changes still
-wait for the next application launch. See [native configuration](managed-runtime.md#desktop-tunnel-boundary).
+[live route replacement](#live-route-replacement), including Managed SSH.
+See [native configuration](managed-runtime.md#desktop-tunnel-boundary).
 
 ```
 idle
@@ -148,24 +148,25 @@ route before making the new one:
 
 1. Synchronously refuse while an action is pending (nothing is written), then
    gate further actions.
-2. When the change may be live (neither side is Managed SSH, and the route may
-   differ), retire the consumer: `HudStore.detach()` stops the state source,
+2. When the route may differ, retire the consumer: `HudStore.detach()` stops the state source,
    which clears its reconnect timer, closes its socket and ignores every late
    open, frame or close from it. Action sockets need no step: the refusal
    guarantees every earlier invocation settled, and a settled invocation never
    sends from a late open.
-3. One native transaction takes the store lock, checks the page generation
-   before save admission, then validates and persists the exact update.
-   With `connect`, native code may apply that same configuration live.
-4. `activated`, `stale` or a missing reply: reload the page, never resume. The
-   new page boots through `main.ts` → `createRuntimeClients()` → `App` →
-   `HudStore` with an empty model, so the old character, context, `seq`
-   high-water mark, feed state, text, feedback and alert baselines are gone, and
-   actions wait for a context received on the new route. A failed reload leaves
-   the page retired and asks the player to restart Imp.
-5. `unchanged`, `restart_required` or `refused`: restart the same source on the
-   same route if it was paused. Its first `connecting` event clears the
-   actionable context until the normal connection lifecycle re-establishes it.
+3. One native transaction checks the page generation before save admission,
+   validates and preflights the exact update, persists it, and attempts live
+   activation. At cutover, the previous page generation is revoked before
+   any Managed ownership is retired.
+4. `activated`, `stale`, `saved_not_activated`, a reply reporting a gameplay
+   retirement fault, or an ambiguous live reply: reload the page, never resume.
+   The new page builds a `HudStore` with an empty model, so the old character,
+   context, `seq` high-water mark, feed state, text, feedback and alert
+   baselines are gone. Actions wait for context received on the new route.
+   A failed reload leaves the page retired and asks the player to restart Imp.
+5. `unchanged`, `restart_required` or a definitive pre-cutover `refused`:
+   restart the same source on the same route only if it was paused and the
+   route is still usable. Its first `connecting` event clears actionable
+   context until the normal connection lifecycle re-establishes it.
 
 A Direct save that keeps the endpoint and token can only be compared natively,
 so it briefly reconnects the same route. Theme, layout, actions, alerts and
@@ -173,18 +174,21 @@ their mute state, and window position persist outside the page. Closing a
 socket doesn't withdraw bytes already sent: an action that settled as uncertain
 stays uncertain, and nothing is retried on the new route.
 
-Disposition of a **Save and connect** by running route (rows) and saved route
-(columns). _Live_ saves, activates and reloads; _restart_ saves and keeps the
-running route until Imp restarts; _same_ saves an equivalent route without
-activation or reload.
+| Running → saved | Local                 | External SSH                              | Managed SSH                                                              | Direct WSS                            |
+| --------------- | --------------------- | ----------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------- |
+| Unconfigured    | Live                  | Live                                      | Live if port free                                                        | Live                                  |
+| Local           | Same                  | Live                                      | Live if port free                                                        | Live                                  |
+| External SSH    | Live                  | Same                                      | Live if port free                                                        | Live                                  |
+| Managed SSH     | Live after retirement | Live after retirement; creates no forward | Same if equivalent; otherwise retire, recheck port and start replacement | Live after retirement                 |
+| Direct WSS      | Live                  | Live                                      | Live if port free                                                        | Same unless endpoint or token changes |
 
-| Running \ saved | Local   | External SSH | Managed SSH                        | Direct WSS                            |
-| --------------- | ------- | ------------ | ---------------------------------- | ------------------------------------- |
-| Unconfigured    | live    | live         | restart                            | live                                  |
-| Local           | same    | live         | restart                            | live                                  |
-| External SSH    | live    | same         | restart                            | live                                  |
-| Managed SSH     | restart | restart      | same; changed destination: restart | restart                               |
-| Direct WSS      | live    | live         | restart                            | same; changed endpoint or token: live |
+A pre-existing unowned listener blocks a changed target to Managed. Always
+leave that listener running. Application startup can still adopt a compatible
+listener; a live replacement never adopts an observed conflict. For a
+live-selected Managed route native readiness must report its child and
+reachable loopback listener before new state or action socket opens. These
+checks and a free-port probe are best effort; Windows can share a listener
+address. They are not a reservation or destination attribution.
 
 A changed Direct token is a different route even when the endpoint and the
 redacted summaries match. An unreachable replacement stays selected and
@@ -193,18 +197,38 @@ admission is blocked. For a current page, a native retirement fault, an active
 or retiring Managed check, or shutdown already begun refuses admission. These
 outcomes write nothing, as do a pending action or unavailable settings.
 
-For an admitted live save, the activation decision is the read of the
-shutdown deadline under the admission mutex, after persistence and while
-the store remains locked. Shutdown wins if it has already set that deadline:
-the save stands but the running route does not change. Otherwise activation
-has won and may update the inert tunnel diagnostic and commit the route
-without the admission mutex. Shutdown waits for the reservation to be
-released through the existing bounded wait, not indefinitely for activation
-or disk I/O. No new gameplay process is created.
+The store and diagnostic/save admission lock order is store first. A save
+reserves both while holding the locks briefly; other saves are refused and
+page boots wait for the reservation to settle. Validation, filesystem I/O,
+retirement, port probes and worker preparation run without either lock.
+Exit before cutover leaves the old route and saved candidate intact. At
+cutover the store advances the generation, removes the old running
+configuration, and retains ownership evidence until retirement is confirmed.
+A new worker blocks behind a launch gate. The final decision holds store
+then admission just long enough to publish the route and release that gate.
+Shutdown fences this decision, signals the selected supervisor, and waits
+for the reservation only until the common six-second deadline. The Managed
+join gets only the time remaining, with its unchanged four-second cap.
+An already admitted create may race the stop, within Part A containment.
 
-An adopted or foreign `8789` listener, and any owned Managed supervisor,
-stay untouched because every Managed transition is restart-only. Imp never
-stops a player's own External tunnel.
+| Failure                                                                           | Saved                              | Previous consumer                                       |
+| --------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------- |
+| Stale                                                                             | Unchanged                          | Never resumed by stale page                             |
+| Validation, admission, persistence or preflight refusal                           | Unchanged                          | May resume if still usable                              |
+| Exit wins before cutover                                                          | Candidate if persistence succeeded | Old route intact until exit                             |
+| Unconfirmed gameplay retirement                                                   | Candidate if persistence succeeded | Revoked; no replacement; native fault requires restart  |
+| Occupied port after cutover, failed worker preparation or exit wins before launch | Candidate                          | Revoked; never resumed                                  |
+| Replacement offline or login fails                                                | Candidate is the running selection | Revoked; only replacement retries                       |
+| Lost live IPC reply or failed reload                                              | Native outcome stands              | Old page remains inert; quit and reopen if reload fails |
+
+If native observes a gameplay retirement fault at the post-save activation
+decision, it returns `saved_not_activated` and fences the old page. The renderer
+never resumes on a summary or refusal that reports the fault. A fault that
+latches later cannot change an earlier reply: native then denies new Managed
+socket opens and refuses checks and saves. The fault survives reload; a new
+page gets no socket authority. A separate Managed diagnostic retirement fault
+blocks checks and saves but does not itself retire the gameplay route.
+Neither cancellation nor a compatible listener is evidence of retirement.
 
 ## One-shot Managed SSH diagnostic
 

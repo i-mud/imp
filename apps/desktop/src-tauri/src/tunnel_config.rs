@@ -8,16 +8,17 @@ use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use tempfile::NamedTempFile;
 use url::Url;
 
 use crate::managed_check::ManagedCheck;
-use crate::tunnel::SSH_FORWARD_PORT;
+use crate::tunnel::{self, Retirement, TunnelStatus, TunnelSupervisor, SSH_FORWARD_PORT};
 
 const UNAVAILABLE_ERROR: &str =
     "Imp could not read tunnel.json. Restore a valid file or move it aside, then restart Imp.";
@@ -288,6 +289,10 @@ pub struct PageConnection {
     #[serde(flatten)]
     pub config: RuntimeConnectionConfig,
     pub generation: u64,
+    #[serde(rename = "managedGameplay")]
+    pub managed_gameplay: bool,
+    #[serde(rename = "routeIssue", skip_serializing_if = "Option::is_none")]
+    pub route_issue: Option<RouteIssue>,
 }
 
 /// Native connection settings safe to show in the settings UI.
@@ -312,6 +317,16 @@ pub struct ConnectionSettingsStatus {
     pub running: Option<ConnectionSettings>,
     pub saved: Option<ConnectionSettings>,
     pub pending_restart: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_issue: Option<RouteIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteIssue {
+    GameplayRetirementUnconfirmed,
+    ManagedPortOccupied,
+    ReplacementUnavailable,
 }
 
 /// The result of one save-and-connect request. Refusals are part of the result
@@ -325,6 +340,11 @@ pub enum SaveOutcome {
     Unchanged { settings: ConnectionSettingsStatus },
     /// Saved; the previous route keeps running until Imp restarts.
     RestartRequired { settings: ConnectionSettingsStatus },
+    /// Saved, but the previous consumer has been revoked and must not resume.
+    SavedNotActivated {
+        settings: ConnectionSettingsStatus,
+        error: RouteIssue,
+    },
     /// A newer page owns settings changes; nothing was written.
     Stale,
     /// Nothing was written or activated.
@@ -411,7 +431,7 @@ impl fmt::Debug for ConnectionSettingsUpdate {
 
 type PersistConfig = fn(&Path, &TunnelConfig, bool) -> Result<(), String>;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadedConfig {
     Configured(TunnelConfig),
     Unconfigured,
@@ -442,15 +462,17 @@ impl LoadedConfig {
 
 /// Owns the persisted desktop transport configuration and the running route.
 ///
-/// One lock orders page boots, settings reads and save-and-connect requests.
-/// A save persists the exact validated update and, when the page asks to
-/// connect and no owned SSH supervisor would need replacing, makes that same
-/// configuration the running route. Anything else keeps the running route
-/// until restart.
+/// Page boots wait for the save reservation to settle. Acquire the store
+/// lock before admission, never across disk I/O or process operations.
 pub struct ConnectionConfigStore {
     path: PathBuf,
     state: Mutex<StoreState>,
+    settled: Condvar,
+    gameplay_fault: Arc<AtomicBool>,
+    forward_port: u16,
     persist: PersistConfig,
+    #[cfg(test)]
+    before_activation: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct StoreState {
@@ -461,11 +483,23 @@ struct StoreState {
     // activations advance it, so a superseded page, or a replayed request from
     // a page whose route was replaced, can neither save nor activate.
     generation: u64,
+    transitioning: bool,
+    tunnel: Arc<TunnelSupervisor>,
+    issue: Option<RouteIssue>,
 }
 
 impl StoreState {
     fn saved(&self) -> Option<&TunnelConfig> {
         self.next.as_ref().or_else(|| self.running.configured())
+    }
+}
+
+struct Transition<'a>(&'a ConnectionConfigStore);
+
+impl Drop for Transition<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().transitioning = false;
+        self.0.settled.notify_all();
     }
 }
 
@@ -483,82 +517,300 @@ impl ConnectionConfigStore {
                 running,
                 next: None,
                 generation: 0,
+                transitioning: false,
+                tunnel: TunnelSupervisor::inactive(),
+                issue: None,
             }),
+            settled: Condvar::new(),
+            gameplay_fault: Arc::default(),
+            forward_port: SSH_FORWARD_PORT,
             persist: persist_config,
+            #[cfg(test)]
+            before_activation: None,
         }
+    }
+
+    pub(crate) fn with_tunnel(
+        mut self,
+        tunnel: Arc<TunnelSupervisor>,
+        gameplay_fault: Arc<AtomicBool>,
+    ) -> Self {
+        self.state.get_mut().tunnel = tunnel;
+        self.gameplay_fault = gameplay_fault;
+        self
+    }
+
+    fn settled_state(&self) -> parking_lot::MutexGuard<'_, StoreState> {
+        let mut state = self.state.lock();
+        while state.transitioning {
+            self.settled.wait(&mut state);
+        }
+        state
+    }
+
+    fn route_issue(&self, state: &StoreState) -> Option<RouteIssue> {
+        if self.gameplay_fault.load(Ordering::Acquire) {
+            Some(RouteIssue::GameplayRetirementUnconfirmed)
+        } else {
+            state.issue
+        }
+    }
+
+    fn summary(&self, state: &StoreState) -> ConnectionSettingsStatus {
+        let issue = self.route_issue(state);
+        let running = if issue.is_some() {
+            &LoadedConfig::Unconfigured
+        } else {
+            &state.running
+        };
+        let mut settings = summarize(running, state.saved());
+        settings.route_issue = issue;
+        settings
+    }
+
+    pub(crate) fn selected_tunnel(&self) -> Arc<TunnelSupervisor> {
+        Arc::clone(&self.state.lock().tunnel)
+    }
+
+    pub(crate) fn tunnel_status(&self, generation: Option<u64>) -> Option<TunnelStatus> {
+        let state = self.state.lock();
+        (generation.is_none_or(|generation| generation == state.generation)
+            && self.route_issue(&state).is_none())
+        .then(|| state.tunnel.status())
+    }
+
+    pub(crate) fn managed_gameplay_ready(&self, generation: u64) -> bool {
+        let state = self.state.lock();
+        generation == state.generation
+            && self.route_issue(&state).is_none()
+            && state
+                .running
+                .configured()
+                .is_some_and(|config| config.mode == TunnelMode::Managed)
+            && state.tunnel.permits_gameplay()
     }
 
     /// Registers a new renderer page. Only the returned generation can change
     /// settings from now on; earlier pages become read-only.
     pub fn boot(&self) -> Result<PageConnection, String> {
-        let mut state = self.state.lock();
+        let mut state = self.settled_state();
         state.generation = next_generation(state.generation).ok_or(GENERATIONS_EXHAUSTED)?;
+        let route_issue = self.route_issue(&state);
+        let running = if route_issue.is_some() {
+            &LoadedConfig::Unavailable
+        } else {
+            &state.running
+        };
         Ok(PageConnection {
-            config: state.running.runtime_connection_config(),
+            config: running.runtime_connection_config(),
             generation: state.generation,
+            managed_gameplay: running
+                .configured()
+                .is_some_and(|config| config.mode == TunnelMode::Managed),
+            route_issue,
         })
     }
 
     pub fn settings(&self) -> Result<ConnectionSettingsStatus, String> {
-        let state = self.state.lock();
-        let saved = state.saved();
-        check_saved(&self.path, &state.running, saved)?;
-        Ok(summarize(&state.running, saved))
+        loop {
+            let (running, saved) = {
+                let state = self.settled_state();
+                (state.running.clone(), state.saved().cloned())
+            };
+            let matches_disk = check_saved(&self.path, &running, saved.as_ref());
+            let state = self.settled_state();
+            if state.running == running && state.saved() == saved.as_ref() {
+                matches_disk?;
+                return Ok(self.summary(&state));
+            }
+        }
     }
 
-    /// Persists `update` for the page `generation`. With `connect`, the same
-    /// validated configuration becomes the running route when neither it nor
-    /// the running route is Managed SSH. Lock the store before admission;
-    /// the reservation keeps shutdown waiting without holding the admission mutex.
+    /// Persists one exact candidate. A live cutover revokes the requesting
+    /// generation before touching its Managed owner; boot waits for settlement.
     pub fn apply(
         &self,
         check: &Arc<ManagedCheck>,
         generation: u64,
         update: ConnectionSettingsUpdate,
         connect: bool,
-        activate: impl FnOnce(&TunnelConfig),
     ) -> Result<SaveOutcome, String> {
-        let mut state = self.state.lock();
-        if generation != state.generation {
-            return Ok(SaveOutcome::Stale);
-        }
-        let reservation = match check.reserve_save() {
-            Ok(reservation) => reservation,
-            Err(error) => {
+        self.apply_with(
+            check,
+            generation,
+            update,
+            connect,
+            TunnelSupervisor::prepare_live,
+        )
+    }
+
+    pub(crate) fn apply_with(
+        &self,
+        check: &Arc<ManagedCheck>,
+        generation: u64,
+        update: ConnectionSettingsUpdate,
+        connect: bool,
+        prepare: impl FnOnce(ManagedDestination, u16, Arc<AtomicBool>) -> std::io::Result<PreparedRoute>,
+    ) -> Result<SaveOutcome, String> {
+        let (reservation, running, saved, old, next) = {
+            let mut state = self.state.lock();
+            if generation != state.generation {
+                return Ok(SaveOutcome::Stale);
+            }
+            if state.transitioning {
                 return Ok(SaveOutcome::Refused {
-                    error: error.into(),
+                    error: "save_in_progress".into(),
                 });
             }
+            let reservation = match check.reserve_save() {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    return Ok(SaveOutcome::Refused {
+                        error: error.into(),
+                    })
+                }
+            };
+            state.transitioning = true;
+            (
+                reservation,
+                state.running.clone(),
+                state.saved().cloned(),
+                Arc::clone(&state.tunnel),
+                next_generation(generation),
+            )
         };
-        let saved = state.saved();
-        check_saved(&self.path, &state.running, saved)?;
-        let updated = saved.unwrap_or(&TunnelConfig::default()).updated(update)?;
-        (self.persist)(&self.path, &updated, saved.is_none())?;
-
-        let running = state.running.configured();
-        let unchanged = running.is_some_and(|running| running.same_route(&updated));
-        // Replacing an owned Managed SSH supervisor is not supported live yet.
-        let unowned = |config: &TunnelConfig| config.mode != TunnelMode::Managed;
-        let supported = connect && !unchanged && unowned(&updated) && running.is_none_or(unowned);
-        let next = next_generation(state.generation)
-            .filter(|_| supported && reservation.allows_activation());
-        if let Some(next) = next {
-            activate(&updated);
-            state.running = LoadedConfig::Configured(updated.clone());
-            state.generation = next;
-        }
-        let activated = next.is_some();
-        state.next = Some(updated);
-        let settings = summarize(&state.running, state.next.as_ref());
-        Ok(if activated {
-            SaveOutcome::Activated { settings }
-        } else if unchanged {
-            SaveOutcome::Unchanged { settings }
+        let _transition = Transition(self);
+        check_saved(&self.path, &running, saved.as_ref())?;
+        let updated = saved
+            .as_ref()
+            .unwrap_or(&TunnelConfig::default())
+            .updated(update)?;
+        let previous = running.configured();
+        let managed_before = previous.is_some_and(|config| config.mode == TunnelMode::Managed);
+        let unchanged = previous.is_some_and(|config| config.same_route(&updated));
+        let activate = next.filter(|_| connect && !unchanged);
+        let destination = if activate.is_some() && updated.mode == TunnelMode::Managed {
+            let destination = updated.managed_destination()?;
+            if !tunnel::forward_port_free(self.forward_port)
+                && !(managed_before && old.owns_forward())
+            {
+                return Ok(SaveOutcome::Refused {
+                    error: "managed_port_occupied".into(),
+                });
+            }
+            Some(destination)
         } else {
-            SaveOutcome::RestartRequired { settings }
-        })
+            None
+        };
+
+        (self.persist)(&self.path, &updated, saved.is_none())?;
+        {
+            let mut state = self.state.lock();
+            state.next = Some(updated.clone());
+            #[cfg(test)]
+            if let Some(before_activation) = &self.before_activation {
+                before_activation();
+            }
+            let Some(next) = activate.filter(|_| reservation.allows_activation()) else {
+                let settings = self.summary(&state);
+                // Classify the reply using the same fault snapshot as its settings.
+                // The worker can latch its fault while admission is being decided.
+                if let Some(error @ RouteIssue::GameplayRetirementUnconfirmed) =
+                    settings.route_issue
+                {
+                    if let Some(next) = next {
+                        state.generation = next;
+                    }
+                    return Ok(SaveOutcome::SavedNotActivated { settings, error });
+                }
+                return Ok(if unchanged && settings.route_issue.is_none() {
+                    SaveOutcome::Unchanged { settings }
+                } else {
+                    SaveOutcome::RestartRequired { settings }
+                });
+            };
+            state.generation = next;
+            // A lost reply or unwind after this point must never boot the old route.
+            state.running = LoadedConfig::Unconfigured;
+            state.issue = Some(RouteIssue::ReplacementUnavailable);
+        }
+
+        if managed_before {
+            let started = std::time::Instant::now();
+            let retirement = old.shutdown();
+            eprintln!(
+                "imp: managed route retirement outcome={retirement:?} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+            if retirement == Retirement::Unconfirmed {
+                return Ok(self.activation_failed(RouteIssue::GameplayRetirementUnconfirmed));
+            }
+        }
+        let (replacement, launch) = if let Some(destination) = destination {
+            if !tunnel::forward_port_free(self.forward_port) {
+                return Ok(self.activation_failed(RouteIssue::ManagedPortOccupied));
+            }
+            match prepare(
+                destination,
+                self.forward_port,
+                Arc::clone(&self.gameplay_fault),
+            ) {
+                Ok((replacement, launch)) => (replacement, Some(launch)),
+                Err(error) => {
+                    eprintln!("imp: could not prepare managed SSH replacement: {error}");
+                    return Ok(self.activation_failed(RouteIssue::ReplacementUnavailable));
+                }
+            }
+        } else {
+            (
+                match updated.mode {
+                    TunnelMode::External => TunnelSupervisor::external(),
+                    TunnelMode::Direct => TunnelSupervisor::direct(),
+                    _ => TunnelSupervisor::inactive(),
+                },
+                None,
+            )
+        };
+
+        let mut state = self.state.lock();
+        let committed = reservation.commit_if_open(|| {
+            // Install before admitting launch; shutdown snapshots this slot
+            // only after admission and the store have both been released.
+            state.tunnel = replacement;
+            if launch.is_some_and(|launch| launch.send(()).is_err()) {
+                return false;
+            }
+            state.running = LoadedConfig::Configured(updated);
+            state.issue = None;
+            true
+        });
+        if committed == Some(true) {
+            Ok(SaveOutcome::Activated {
+                settings: self.summary(&state),
+            })
+        } else {
+            let error = self
+                .route_issue(&state)
+                .unwrap_or(RouteIssue::ReplacementUnavailable);
+            state.issue = Some(error);
+            Ok(SaveOutcome::SavedNotActivated {
+                settings: self.summary(&state),
+                error,
+            })
+        }
+    }
+
+    fn activation_failed(&self, error: RouteIssue) -> SaveOutcome {
+        let mut state = self.state.lock();
+        state.issue = Some(error);
+        SaveOutcome::SavedNotActivated {
+            settings: self.summary(&state),
+            error,
+        }
     }
 }
+
+type PreparedRoute = (Arc<TunnelSupervisor>, std::sync::mpsc::Sender<()>);
 
 fn check_saved(
     path: &Path,
@@ -585,6 +837,7 @@ fn summarize(running: &LoadedConfig, saved: Option<&TunnelConfig>) -> Connection
             (None, None) => false,
             _ => true,
         },
+        route_issue: None,
     }
 }
 
@@ -1008,9 +1261,7 @@ mod tests {
             update: ConnectionSettingsUpdate,
         ) -> Result<ConnectionSettingsStatus, String> {
             let generation = self.boot()?.generation;
-            match self.apply(&Arc::default(), generation, update, false, |_| {
-                unreachable!("save-only activated")
-            })? {
+            match self.apply(&Arc::default(), generation, update, false)? {
                 SaveOutcome::Unchanged { settings } | SaveOutcome::RestartRequired { settings } => {
                     Ok(settings)
                 }
@@ -1949,9 +2200,7 @@ mod tests {
         page: u64,
         update: ConnectionSettingsUpdate,
     ) -> SaveOutcome {
-        store
-            .apply(&Arc::default(), page, update, true, |_| {})
-            .unwrap()
+        store.apply(&Arc::default(), page, update, true).unwrap()
     }
 
     /// A new page's runtime tuple, without its generation, and that generation.
@@ -2016,13 +2265,7 @@ mod tests {
 
         // An equivalent save keeps the route and the page; it never reaches activation.
         let outcome = store
-            .apply(
-                &Arc::default(),
-                direct,
-                direct_update(a, None),
-                true,
-                |_| panic!("equivalent route activated"),
-            )
+            .apply(&Arc::default(), direct, direct_update(a, None), true)
             .unwrap();
         assert!(
             matches!(outcome, SaveOutcome::Unchanged { settings } if !settings.pending_restart)
@@ -2030,19 +2273,20 @@ mod tests {
 
         let b = "wss://b.example/imp/state";
         let replacement = URL_SAFE_NO_PAD.encode([1; 32]);
-        let mut seen = None;
         let outcome = store
             .apply(
                 &Arc::default(),
                 direct,
                 direct_update(b, Some(&replacement)),
                 true,
-                |config| seen = Some(config.clone()),
             )
             .unwrap();
         activated(outcome);
         // The committed route is the exact validated configuration that was persisted.
-        assert_eq!(seen, Some(direct_config(b, &replacement)));
+        assert_eq!(
+            store.state.lock().running,
+            LoadedConfig::Configured(direct_config(b, &replacement))
+        );
         assert_eq!(
             load(&path),
             LoadedConfig::Configured(direct_config(b, &replacement))
@@ -2072,52 +2316,101 @@ mod tests {
     }
 
     #[test]
-    fn managed_on_either_side_is_saved_but_keeps_the_running_route() {
+    fn managed_pairings_publish_exactly_once_and_equivalent_saves_keep_the_supervisor() {
+        use std::sync::mpsc;
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tunnel.json");
-        persist_config(&path, &mode_update_config(TunnelMode::Local), true).unwrap();
-        let store = ConnectionConfigStore::new(path.clone(), load(&path));
-        let (local, page_generation) = page(&store);
+        let check = Arc::new(ManagedCheck::default());
+        let mut store = ConnectionConfigStore::new(path.clone(), load(&path))
+            .with_tunnel(TunnelSupervisor::inactive(), check.gameplay_fault_flag());
+        store.forward_port = 0;
+        let to_managed = |alias: &str| {
+            let generation = store.boot().unwrap().generation;
+            let (launch, admitted) = mpsc::channel();
+            let replacement = TunnelSupervisor::inactive();
+            let old = store.selected_tunnel();
+            let update = ConnectionSettingsUpdate {
+                ssh_target: alias.into(),
+                ..mode_update(TunnelMode::Managed)
+            };
+            let outcome = store
+                .apply_with(&check, generation, update.clone(), true, |dest, _, _| {
+                    assert_eq!(dest, ManagedDestination::Alias(alias.into()));
+                    assert!(!store.managed_gameplay_ready(generation));
+                    assert_eq!(load(&path).configured().unwrap().ssh_target, alias);
+                    Ok((Arc::clone(&replacement), launch))
+                })
+                .unwrap();
+            activated(outcome);
+            admitted
+                .try_recv()
+                .expect("published replacement not admitted");
+            assert!(Arc::ptr_eq(&replacement, &store.selected_tunnel()));
+            assert!(!Arc::ptr_eq(&old, &replacement));
+            let generation = store.boot().unwrap().generation;
+            let outcome = store
+                .apply_with(&check, generation, update, true, |_, _, _| {
+                    panic!("equivalent route constructed a supervisor")
+                })
+                .unwrap();
+            assert!(matches!(outcome, SaveOutcome::Unchanged { .. }));
+            assert_eq!(store.state.lock().generation, generation);
+            assert!(Arc::ptr_eq(&replacement, &store.selected_tunnel()));
+        };
+        to_managed("first");
+        to_managed("second");
+        for update in [
+            local_update(),
+            direct_update("wss://target.example/state", Some(VALID_TOKEN)),
+            mode_update(TunnelMode::External),
+        ] {
+            let generation = store.boot().unwrap().generation;
+            activated(store.apply(&check, generation, update, true).unwrap());
+            to_managed("avatar");
+        }
+    }
 
-        let outcome = connect(&store, page_generation, mode_update(TunnelMode::Managed));
-        assert!(
-            matches!(outcome, SaveOutcome::RestartRequired { settings } if settings.pending_restart)
-        );
+    #[test]
+    fn occupied_port_refuses_without_writes_and_failed_prepare_leaves_no_running_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tunnel.json");
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut store = ConnectionConfigStore::new(path.clone(), load(&path));
+        store.forward_port = listener.local_addr().unwrap().port();
+        let generation = store.boot().unwrap().generation;
         assert_eq!(
-            load(&path),
-            LoadedConfig::Configured(mode_update_config(TunnelMode::Managed))
+            connect(&store, generation, mode_update(TunnelMode::Managed)),
+            SaveOutcome::Refused {
+                error: "managed_port_occupied".into()
+            }
         );
-        // Nothing switched, so the same page may save again; returning to the running route is unchanged.
-        let outcome = connect(&store, page_generation, local_update());
-        assert!(
-            matches!(outcome, SaveOutcome::Unchanged { settings } if !settings.pending_restart)
-        );
-        // Without `connect`, even a supported change only saves.
+        assert!(!path.exists());
+        assert_eq!(store.state.lock().generation, generation);
+        drop(listener);
+        store.forward_port = 0;
         let outcome = store
-            .apply(
+            .apply_with(
                 &Arc::default(),
-                page_generation,
-                mode_update(TunnelMode::External),
-                false,
-                |_| panic!("connected"),
+                generation,
+                mode_update(TunnelMode::Managed),
+                true,
+                |_, _, _| Err(std::io::ErrorKind::PermissionDenied.into()),
             )
             .unwrap();
-        assert!(matches!(outcome, SaveOutcome::RestartRequired { .. }));
-        assert_eq!(page(&store).0, local);
-
-        persist_config(&path, &mode_update_config(TunnelMode::Managed), false).unwrap();
-        let restarted = ConnectionConfigStore::new(path.clone(), load(&path));
-        let (managed, page_generation) = page(&restarted);
-        let outcome = connect(&restarted, page_generation, local_update());
-        assert!(matches!(outcome, SaveOutcome::RestartRequired { .. }));
-        assert_eq!(page(&restarted).0, managed);
-        let (_, page_generation) = page(&restarted);
-        let outcome = connect(
-            &restarted,
-            page_generation,
-            mode_update(TunnelMode::Managed),
+        assert!(
+            matches!(outcome, SaveOutcome::SavedNotActivated { error: RouteIssue::ReplacementUnavailable, settings }
+            if settings.running.is_none() && settings.saved.is_some())
         );
-        assert!(matches!(outcome, SaveOutcome::Unchanged { .. }));
+        assert_eq!(
+            store.boot().unwrap().route_issue,
+            Some(RouteIssue::ReplacementUnavailable)
+        );
+        assert_ne!(load(&path), LoadedConfig::Unconfigured);
+        assert_eq!(
+            connect(&store, generation, local_update()),
+            SaveOutcome::Stale
+        );
     }
 
     #[test]
@@ -2135,7 +2428,6 @@ mod tests {
                 page_generation,
                 direct_update("ws://a.example/state", Some(VALID_TOKEN)),
                 true,
-                |_| panic!("invalid settings activated"),
             )
             .unwrap_err();
         assert_eq!(error, "direct remote URL must use wss");
@@ -2146,7 +2438,6 @@ mod tests {
                 page_generation,
                 mode_update(TunnelMode::External),
                 true,
-                |_| panic!("unsaved activated"),
             )
             .unwrap_err();
         assert_eq!(error, "simulated persistence failure");
@@ -2159,7 +2450,6 @@ mod tests {
                 page_generation,
                 mode_update(TunnelMode::External),
                 true,
-                |_| panic!("unsafe file"),
             )
             .unwrap_err();
         assert_eq!(error, UNAVAILABLE_ERROR);
@@ -2191,13 +2481,7 @@ mod tests {
         let assert_refused = |check: &Arc<ManagedCheck>, error: &str| {
             let save = |generation| {
                 store
-                    .apply(
-                        check,
-                        generation,
-                        mode_update(TunnelMode::External),
-                        true,
-                        |_| panic!("blocked save activated"),
-                    )
+                    .apply(check, generation, mode_update(TunnelMode::External), true)
                     .unwrap()
             };
             assert_eq!(save(stale), SaveOutcome::Stale);
@@ -2233,6 +2517,16 @@ mod tests {
             CheckResult::RetirementUnconfirmed
         );
         assert_refused(&check, "retirement_unconfirmed");
+        let settings = store.settings().unwrap();
+        assert_eq!(settings.running.unwrap().mode, TunnelMode::Local);
+        assert!(settings.route_issue.is_none());
+        assert_eq!(store.state.lock().generation, current);
+
+        let gameplay = Arc::new(ManagedCheck::default());
+        gameplay
+            .gameplay_fault_flag()
+            .store(true, Ordering::Release);
+        assert_refused(&gameplay, "gameplay_retirement_unconfirmed");
 
         let closing = Arc::new(ManagedCheck::default());
         assert_eq!(
@@ -2260,16 +2554,44 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_orders_activation_and_page_boot_sees_only_the_finished_route() {
+    fn persisted_save_orders_shutdown_and_gameplay_faults_before_cutover() {
         use std::sync::mpsc;
 
-        for shutdown_wins in [true, false] {
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Activate,
+            Shutdown,
+            FaultDuringPersist,
+            FaultAtAdmissionDecision,
+        }
+        use Boundary::*;
+        for boundary in [
+            Activate,
+            Shutdown,
+            FaultDuringPersist,
+            FaultAtAdmissionDecision,
+        ] {
+            let faulted = matches!(boundary, FaultDuringPersist | FaultAtAdmissionDecision);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tunnel.json");
-            persist_config(&path, &mode_update_config(TunnelMode::Local), true).unwrap();
-            let mut store = ConnectionConfigStore::new(path.clone(), load(&path));
-            store.persist = gated_persist;
+            let running = if faulted {
+                TunnelMode::Managed
+            } else {
+                TunnelMode::Local
+            };
+            persist_config(&path, &mode_update_config(running), true).unwrap();
+            let previous_bytes = std::fs::read(&path).unwrap();
             let check = Arc::new(ManagedCheck::default());
+            let fault = check.gameplay_fault_flag();
+            let old = TunnelSupervisor::inactive();
+            let mut store = ConnectionConfigStore::new(path.clone(), load(&path))
+                .with_tunnel(Arc::clone(&old), Arc::clone(&fault));
+            if matches!(boundary, FaultAtAdmissionDecision) {
+                let fault = Arc::clone(&fault);
+                store.before_activation =
+                    Some(Box::new(move || fault.store(true, Ordering::Release)));
+            }
+            store.persist = gated_persist;
             let (entered, persisting) = mpsc::sync_channel(0);
             let (release, released) = mpsc::sync_channel(0);
             *GATED_PERSIST.lock().unwrap() = Some((entered, released));
@@ -2283,35 +2605,74 @@ mod tests {
                             page_generation,
                             mode_update(TunnelMode::External),
                             true,
-                            |_| {
-                                assert!(!shutdown_wins);
-                                // Activation has won, but the running route is not assigned yet.
-                                assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
-                            },
                         )
                         .unwrap()
                 });
                 persisting.recv().unwrap();
-                assert!(store.state.try_lock().is_none());
-                if shutdown_wins {
-                    // Shutdown can begin during I/O, but sees the admitted save.
-                    assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
+                assert!(store.state.try_lock().is_some());
+                assert_eq!(std::fs::read(&path).unwrap(), previous_bytes);
+                match boundary {
+                    Shutdown => assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait),
+                    FaultDuringPersist => fault.store(true, Ordering::Release),
+                    _ => {}
                 }
                 let booting = scope.spawn(|| page(&store));
                 release.send(()).unwrap();
                 (saving.join().unwrap(), booting.join().unwrap())
             });
 
-            assert_eq!(check.shutdown(), ShutdownOutcome::Retired);
-            assert_eq!(
-                load(&path),
-                LoadedConfig::Configured(mode_update_config(TunnelMode::External))
-            );
-            if shutdown_wins {
+            let saved = b"{\n  \"mode\": \"external\"\n}\n";
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+            if faulted {
+                assert!(
+                    matches!(
+                        outcome,
+                        SaveOutcome::SavedNotActivated {
+                            settings,
+                            error: RouteIssue::GameplayRetirementUnconfirmed,
+                        } if settings.pending_restart
+                            && settings.running.is_none()
+                            && settings.saved.as_ref().is_some_and(|saved| saved.mode == TunnelMode::External)
+                            && settings.route_issue == Some(RouteIssue::GameplayRetirementUnconfirmed)
+                    ),
+                    "{boundary:?}"
+                );
+                assert_eq!(generation, page_generation + 2);
+                assert_eq!(runtime["mode"], "unavailable");
+                assert!(runtime["stateUrl"].is_null() && runtime["authenticationToken"].is_null());
+                assert!(!store.managed_gameplay_ready(generation));
+                assert!(store.tunnel_status(Some(generation)).is_none());
+                assert!(Arc::ptr_eq(&store.selected_tunnel(), &old));
+                assert_eq!(
+                    store
+                        .apply(&check, page_generation, local_update(), true)
+                        .unwrap(),
+                    SaveOutcome::Stale
+                );
+                assert_eq!(
+                    store
+                        .apply(&check, generation, local_update(), true)
+                        .unwrap(),
+                    SaveOutcome::Refused {
+                        error: "gameplay_retirement_unconfirmed".into()
+                    }
+                );
+                assert_eq!(
+                    check.run_with(1, serde_json::json!({"sshTarget": "fixture"}), |_, _, _| {
+                        panic!("faulted admission ran a diagnostic")
+                    }),
+                    CheckResult::GameplayRetirementUnconfirmed
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), saved);
+            } else if matches!(boundary, Shutdown) {
                 assert!(matches!(
                     outcome,
-                    SaveOutcome::RestartRequired { settings } if settings.pending_restart
+                    SaveOutcome::RestartRequired { settings }
+                        if settings.pending_restart
+                            && settings.route_issue.is_none()
+                            && settings.running.as_ref().is_some_and(|running| running.mode == TunnelMode::Local)
                 ));
+                assert!(Arc::ptr_eq(&store.selected_tunnel(), &old));
                 assert!(runtime["stateUrl"].is_null());
                 assert_eq!(generation, page_generation + 1);
             } else {
@@ -2322,7 +2683,109 @@ mod tests {
                 );
                 assert_eq!(generation, page_generation + 2);
             }
+            assert_eq!(check.shutdown(), ShutdownOutcome::Retired);
         }
+    }
+
+    #[test]
+    fn shutdown_during_replacement_preparation_never_admits_its_worker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tunnel.json");
+        let check = Arc::new(ManagedCheck::default());
+        let mut store = ConnectionConfigStore::new(path.clone(), load(&path))
+            .with_tunnel(TunnelSupervisor::inactive(), check.gameplay_fault_flag());
+        store.forward_port = 0;
+        let old = store.selected_tunnel();
+        let generation = store.boot().unwrap().generation;
+        let (entered, preparing) = mpsc::channel();
+        let (release, prepared) = mpsc::channel();
+        let (launch, worker) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| {
+                store
+                    .apply_with(
+                        &check,
+                        generation,
+                        mode_update(TunnelMode::Managed),
+                        true,
+                        move |_, _, _| {
+                            entered.send(()).unwrap();
+                            prepared.recv_timeout(Duration::from_secs(5)).unwrap();
+                            Ok((TunnelSupervisor::inactive(), launch))
+                        },
+                    )
+                    .unwrap()
+            });
+            preparing.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(Arc::ptr_eq(&store.selected_tunnel(), &old));
+            assert!(!store.managed_gameplay_ready(generation));
+            assert!(store.tunnel_status(Some(generation)).is_none());
+            assert_eq!(
+                store
+                    .apply(&check, generation, local_update(), true)
+                    .unwrap(),
+                SaveOutcome::Stale
+            );
+            assert_eq!(check.begin_shutdown(), ExitReadiness::NeedsWait);
+            let boot = scope.spawn(|| store.boot().unwrap());
+            release.send(()).unwrap();
+            assert!(matches!(
+                saving.join().unwrap(),
+                SaveOutcome::SavedNotActivated {
+                    error: RouteIssue::ReplacementUnavailable,
+                    ..
+                }
+            ));
+            assert_eq!(worker.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert_eq!(
+                boot.join().unwrap().route_issue,
+                Some(RouteIssue::ReplacementUnavailable)
+            );
+        });
+        assert_eq!(
+            load(&path),
+            LoadedConfig::Configured(mode_update_config(TunnelMode::Managed))
+        );
+        assert!(Arc::ptr_eq(&store.selected_tunnel(), &old));
+    }
+
+    #[test]
+    fn gameplay_fault_boots_without_state_url_or_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tunnel.json");
+        let config = mode_update_config(TunnelMode::Managed);
+        persist_config(&path, &config, true).unwrap();
+        let check = Arc::new(ManagedCheck::default());
+        let fault = check.gameplay_fault_flag();
+        let bytes = std::fs::read(&path).unwrap();
+        let store = ConnectionConfigStore::new(path.clone(), LoadedConfig::Configured(config))
+            .with_tunnel(TunnelSupervisor::inactive(), Arc::clone(&fault));
+        let old = store.boot().unwrap().generation;
+        fault.store(true, Ordering::Release);
+        assert_eq!(
+            store.apply(&check, old, local_update(), true).unwrap(),
+            SaveOutcome::Refused {
+                error: "gameplay_retirement_unconfirmed".into()
+            }
+        );
+        assert_eq!(store.state.lock().generation, old);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!store.managed_gameplay_ready(old));
+        let replacement = store.boot().unwrap();
+        assert_eq!(
+            replacement.route_issue,
+            Some(RouteIssue::GameplayRetirementUnconfirmed)
+        );
+        assert_eq!(replacement.config.mode, RuntimeConnectionMode::Unavailable);
+        assert!(
+            replacement.config.state_url.is_none()
+                && replacement.config.authentication_token.is_none()
+        );
+        let settings = store.settings().unwrap();
+        assert!(settings.running.is_none() && settings.saved.is_some() && settings.pending_restart);
     }
 
     #[test]

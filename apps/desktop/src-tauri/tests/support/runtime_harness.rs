@@ -5,6 +5,7 @@ mod guided_forward;
 #[allow(dead_code)]
 #[path = "../../src/managed_check.rs"]
 mod managed_check;
+mod managed_switch;
 #[allow(dead_code)]
 #[path = "../../src/runtime.rs"]
 mod runtime;
@@ -515,6 +516,7 @@ fn main() {
         "io-writer" => io_writer(false),
         "io-large-writer" => io_writer(true),
         "direct-code" => direct_code::run(&args[2..]),
+        "managed-switch" => managed_switch::run(Path::new(&args[2]), Path::new(&args[3])),
         "exit" => std::process::exit(args[2].to_str().unwrap().parse().unwrap()),
         "echo" => println!(
             "{}",

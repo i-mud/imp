@@ -268,6 +268,29 @@ describe('RelayStateSource', () => {
     }
   });
 
+  it('ignores a Managed permission that arrives after stop and a fresh start', async () => {
+    const retired = Promise.withResolvers<boolean>();
+    const current = Promise.withResolvers<boolean>();
+    const factory = vi.fn((url: string) => new FakeWebSocket(url));
+    const source = new RelayStateSource({
+      url: 'ws://127.0.0.1:8789/state',
+      reconnect: { initialDelayMs: 100, maxDelayMs: 1_000, factor: 2 },
+      webSocketFactory: factory,
+      canConnect: vi.fn().mockReturnValueOnce(retired.promise).mockReturnValueOnce(current.promise),
+    });
+    source.start(vi.fn());
+    source.stop();
+    source.start(vi.fn());
+
+    retired.resolve(true);
+    await retired.promise;
+    expect(factory).not.toHaveBeenCalled();
+    current.resolve(true);
+    await current.promise;
+    expect(factory).toHaveBeenCalledExactlyOnceWith('ws://127.0.0.1:8789/state');
+    source.stop();
+  });
+
   it('lets a retired socket neither authenticate, deliver frames nor reconnect, then resumes freshly', () => {
     vi.useFakeTimers();
     try {
