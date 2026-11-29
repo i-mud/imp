@@ -163,12 +163,16 @@ impl TunnelSupervisor {
     /// the port is free again. An unrelated listener at startup is a refusal:
     /// no child, no supervision.
     pub fn managed(destination: ManagedDestination, local_port: u16) -> Arc<Self> {
-        let supervisor = Self::new(TunnelDiagnostic::Reconnecting);
         if matches!(&destination, ManagedDestination::Alias(alias) if alias.trim().is_empty()) {
-            supervisor.control.publish(TunnelDiagnostic::SshUnavailable);
+            let supervisor = Self::new(TunnelDiagnostic::SshUnavailable);
             eprintln!("imp: managed tunnel requires a non-empty sshTarget");
             return supervisor;
         }
+        Self::managed_command(ssh_command(&destination, local_port), local_port)
+    }
+
+    pub(crate) fn managed_command(command: Command, local_port: u16) -> Arc<Self> {
+        let supervisor = Self::new(TunnelDiagnostic::Reconnecting);
 
         if probe_relay_healthz(local_port) {
             // Classified here so the diagnostic is already accurate when this
@@ -185,10 +189,7 @@ impl TunnelSupervisor {
         }
 
         if let Err(error) = supervisor.start_worker(move |control| {
-            control.run(local_port, || {
-                let command = ssh_command(&destination, local_port);
-                Attempt::spawn(&command, control)
-            })
+            control.run(local_port, || Attempt::spawn(&command, control))
         }) {
             eprintln!("imp: failed to start SSH supervisor: {error}");
             supervisor.control.publish(TunnelDiagnostic::SshUnavailable);
@@ -344,7 +345,7 @@ impl WorkerControl {
                         }
                     }
                     self.publish(TunnelDiagnostic::SshUnavailable);
-                    attempt.retire()?;
+                    attempt.retire(Instant::now() + ATTEMPT_RETIREMENT)?;
                 }
                 Err(error) => {
                     #[cfg(unix)]
@@ -639,8 +640,7 @@ impl Attempt {
         })
     }
 
-    fn retire(mut self) -> Result<(), RetirementEvidence> {
-        let deadline = Instant::now() + ATTEMPT_RETIREMENT;
+    fn retire(mut self, deadline: Instant) -> Result<(), RetirementEvidence> {
         let retired = if matches!(self.owner.tree_retired(&mut self.child), Ok(true)) {
             true
         } else if self.owner.begin_tree_retirement(&mut self.child).is_ok() {
@@ -657,6 +657,7 @@ impl Attempt {
             })
         {
             if let Some(stderr) = self.stderr.take() {
+                // A panicked reader has unwound and released its pipe too.
                 let _ = stderr.join();
             }
             Ok(())
@@ -1235,6 +1236,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn finished_panicked_worker_does_not_confirm_retirement() {
+        let supervisor = TunnelSupervisor::new(TunnelDiagnostic::Reconnecting);
+        supervisor
+            .start_worker(|_| panic!("injected worker panic"))
+            .unwrap();
+        assert_eq!(supervisor.shutdown(), Retirement::Unconfirmed);
+        assert!(matches!(
+            *supervisor.worker.lock(),
+            Worker::Unconfirmed {
+                _thread: None,
+                _evidence: None
+            }
+        ));
+        assert_eq!(supervisor.shutdown(), Retirement::Unconfirmed);
+        assert_eq!(
+            supervisor.status().diagnostic,
+            TunnelDiagnostic::SshUnavailable
+        );
+    }
+
+    #[test]
+    fn completed_tree_without_stderr_completion_retains_attempt() {
+        use std::sync::mpsc::channel;
+
+        let timeout = Duration::from_secs(5);
+        let supervisor = TunnelSupervisor::new(TunnelDiagnostic::Reconnecting);
+        let (reader_holds_pipe, held) = channel();
+        let (release_reader, release) = channel();
+        let (reader_dropped_pipe, closed) = channel();
+        supervisor
+            .start_worker(move |_| {
+                let owner = RuntimeOwner::new().unwrap();
+                let executable = std::env::current_exe().unwrap();
+                let mut child = owner
+                    .spawn(
+                        executable.as_os_str(),
+                        ["--list"].map(std::ffi::OsStr::new),
+                        RuntimeStdout::Null,
+                    )
+                    .unwrap();
+                assert!(
+                    confirm_retirement(Instant::now() + timeout, || owner.tree_retired(&mut child))
+                );
+                let pipe = child.stderr.take().unwrap();
+                let stderr = thread::spawn(move || {
+                    reader_holds_pipe.send(()).unwrap();
+                    let _ = release.recv_timeout(timeout);
+                    drop(pipe);
+                    reader_dropped_pipe.send(()).unwrap();
+                });
+                held.recv_timeout(timeout).unwrap();
+                Attempt {
+                    owner,
+                    child,
+                    stderr: Some(stderr),
+                }
+                .retire(Instant::now())
+            })
+            .unwrap();
+        assert_eq!(supervisor.shutdown(), Retirement::Unconfirmed);
+        assert!(matches!(
+            *supervisor.worker.lock(),
+            Worker::Unconfirmed {
+                _thread: None,
+                _evidence: Some(RetirementEvidence::Attempt { .. })
+            }
+        ));
+        release_reader.send(()).unwrap();
+        closed.recv_timeout(timeout).unwrap();
+        assert_eq!(supervisor.shutdown(), Retirement::Unconfirmed);
+    }
+
     fn gated_startup(force_timeout: bool) {
         use std::sync::mpsc::{channel, RecvTimeoutError};
 
@@ -1269,6 +1343,14 @@ mod tests {
             launches.recv_timeout(timeout),
             Err(RecvTimeoutError::Disconnected)
         );
+        if force_timeout {
+            assert!(confirm_retirement(Instant::now() + timeout, || {
+                Ok(matches!(
+                    &*supervisor.worker.lock(),
+                    Worker::Unconfirmed { _thread: Some(handle), .. } if handle.is_finished()
+                ))
+            }));
+        }
         let (expected, diagnostic) = if force_timeout {
             (Retirement::Unconfirmed, TunnelDiagnostic::SshUnavailable)
         } else {

@@ -468,13 +468,16 @@ or the Windows job and child evidence, then for SSH stderr draining to
 finish, with a one-second cleanup budget. A failed cleanup stops retries;
 the worker's result retains the original handles.
 
-Stopping the supervisor prevents further diagnostics and wakes its waits.
-It confirms retirement only after the worker returns and releases the
-attempt. The four-second outer deadline covers an in-flight loopback
-port watch or interruptible startup plus attempt cleanup. If confirmation
-fails, the supervisor retains the thread or retirement evidence and never
-reports it retired. These ownership changes do not enable live settings
-activation.
+Stopping the supervisor wakes its waits and fences later work. A native
+spawn already admitted when cancellation arrives can still finish. The
+supervisor confirms retirement only after the worker returns and releases
+the attempt. The four-second outer deadline covers an in-flight loopback
+port watch or interruptible startup plus attempt cleanup. Unconfirmed
+retirement latches even after a late worker exit. The supervisor retains the
+thread or ownership evidence when available; a panicked worker may have
+already unwound its handles, which is not proof of retirement. A retired
+supervisor is not reusable. These ownership changes do not enable live
+settings activation or prove forwarding-port ownership or destination.
 
 ## Failure boundaries
 

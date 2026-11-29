@@ -816,6 +816,119 @@ fn gameplay_tree_retirement_preserves_independent_processes_and_listener() {
 }
 
 #[test]
+fn managed_supervisor_retires_owned_tree() {
+    let directory = tempfile::tempdir().unwrap();
+    let unrelated_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let external_record = directory.path().join("external");
+    let mut external_child = Parent::new(
+        Command::new(HARNESS)
+            .arg("external-worker")
+            .arg(&external_record)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let external = Process::read(&external_record);
+    assert_eq!(external.pid, external_child.child.id());
+
+    let stderr = directory.path().join("supervisor-stderr");
+    let mut parent = Parent::new(
+        Command::new(HARNESS)
+            .arg("managed-supervisor")
+            .arg(directory.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = parent.child.stdout.take().unwrap();
+    let (messages, replies) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if messages.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let request = |parent: &mut Parent, byte| {
+        parent
+            .child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&[byte])
+            .unwrap();
+        replies.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    wait_until(|| request(&mut parent, b's') == "Live");
+    let root = Process::read(&directory.path().join("managed-child"));
+    let descendant = Process::read(&directory.path().join("managed-descendant"));
+    let services = ["node", "gateway"].map(|role| Process::read(&directory.path().join(role)));
+    root.assert_serving();
+    descendant.assert_serving();
+    for process in &services {
+        process.assert_serving();
+    }
+
+    let report = request(&mut parent, b'r');
+    let (micros, outcome) = report.split_once(' ').unwrap();
+    assert_eq!(outcome, "Confirmed Down");
+
+    // Check before a second shutdown or harness exit can clean anything up.
+    assert!(parent.child.try_wait().unwrap().is_none());
+    for process in [&root, &descendant] {
+        assert!(!process.alive(), "managed pid={} survived", process.pid);
+        // A fresh connect tests listening without assuming the port can already be rebound.
+        let error = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], process.port)),
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        #[cfg(target_os = "linux")]
+        assert!(
+            process.reaped(),
+            "managed pid={} was not reaped",
+            process.pid
+        );
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "Managed supervisor shutdown: {micros} us"
+    )
+    .unwrap();
+    assert!(std::fs::read_to_string(&stderr)
+        .unwrap()
+        .contains("imp: ssh: managed fixture stderr drained"));
+    assert_eq!(
+        request(&mut parent, b'r').split_once(' ').unwrap().1,
+        "Confirmed Down"
+    );
+    assert_eq!(request(&mut parent, b's'), "Down");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("managed-attempts"))
+            .unwrap()
+            .trim(),
+        root.pid.to_string()
+    );
+    for process in &services {
+        process.assert_serving();
+    }
+    assert!(external_child.child.try_wait().unwrap().is_none());
+    external.assert_serving();
+    TcpStream::connect_timeout(
+        &unrelated_listener.local_addr().unwrap(),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+
+    parent.stop(false);
+    assert!(parent.child.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
+#[test]
 fn owned_child_exit_crash_and_restart_are_reaped() {
     let owner = runtime::RuntimeOwner::new().unwrap();
     for abrupt in [false, true] {
