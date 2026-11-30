@@ -323,8 +323,51 @@ Players still need a supported GMCP-capable TinyFugue build, the actual startup
 file and early capture load, and trusted SSH login or explicit Direct setup.
 Direct still requires operator-managed DNS and firewall configuration;
 residential NAT also needs TCP 443 forwarding and an outside-network check.
-Published-artifact gameplay and independent onboarding remain in 29.7.
-Slice 28 recruitment gates are unchanged.
+Published-artifact owner acceptance is recorded in 29.7a below. Independent
+onboarding remains outstanding. Slice 28 recruitment gates are unchanged.
+
+### 29.7a - Published-artifact owner acceptance
+
+**Complete for the priority routes on
+[v0.12.0](https://github.com/i-mud/imp/releases/tag/v0.12.0).** Owner gameplay used
+the upgraded Windows desktop and matching Linux server bundle. Clean Windows
+installation and launch were verified separately in a disposable guest, not
+during the owner run or by an independent player.
+
+- **Local Mudlet:** Imported the package in the test profile, saw the intended
+  character and changing vitals, observed a natural vital alert, delivered one
+  `look`, and recovered fresh state after relaunch without replay.
+- **Managed SSH:** Trusted native Windows OpenSSH login via an existing alias,
+  connection check, live save, changing intended vitals, natural alert, one
+  `look`, and fresh state after relaunch without replay. On a normal
+  TinyFugue 5.2.4 startup, the capture hook loaded before the owner manually
+  connected, then vitals reached Imp.
+- **External SSH:** The player-owned native Windows forward listened only on
+  `127.0.0.1:8789`. The correct character's vitals changed, one `look` reached
+  the intended session, and forward loss recovered without replay. The same
+  tunnel stayed healthy while Imp was closed; fresh vitals resumed on relaunch.
+- **Managed loss and live switch to Local:** The same desktop process replaced
+  its retired SSH child after an authorized interruption. Switching to the
+  distinct Local session retired the replacement and released `8789`. The
+  intended Mudlet state was fresh, both clients stayed running, and no replay
+  was observed.
+
+Separate server-login fields passed the unsaved Managed diagnostic on the
+owner's desktop; saved owner gameplay used the existing alias. The disposable
+published-app rehearsal exercised structured activation and action fencing with
+synthetic contexts. No action was sent against stale state during live recovery.
+
+Direct WSS showed fresh intended state after an authorized token rotation. The
+server's credential file had been preserved across upgrade, but the available
+old token did not match it; end-to-end recovery with the original token and
+off-network NAT were not verified. Direct remains outside initial recruitment.
+
+The owner needed help interpreting an installer checkbox, distinguishing Mudlet
+vital alerts from TinyFugue text matching, and diagnosing the Direct reconnect
+message. Time to live state was not measured. Two
+[hosted Windows SSH-status failures](https://github.com/i-mud/imp/actions/runs/46304657277/job/141477224740)
+remain unexplained and are separate from the previously corrected immediate TCP
+refusal assertion. No independent player was contacted; 29.7b has not started.
 
 ## Slice 28 — External Alpha Readiness
 
@@ -356,10 +399,10 @@ pilot, not a claim of independent clean-install success. Stage A needs neither
 a new disposable Windows guest nor another owner acceptance pass. No tester
 has been contacted and no independent onboarding or gameplay feedback recorded.
 
-The alpha feedback form (`.github/ISSUE_TEMPLATE/alpha_feedback.yml`) exists
-on `main`. Its rendering in the signed-in issue chooser remains unverified;
-players can give feedback directly to the owner. Neither that check nor the
-pending owner decision on `SECURITY.md` blocks Stage A.
+The alpha feedback, bug report, and feature request forms rendered in the
+signed-in issue chooser. No issue was submitted. Players can also give feedback
+directly to the owner. The pending `SECURITY.md` support-policy decision does
+not block Stage A.
 
 For [Stage B and broader recruitment](roadmap.md#slice-28---external-alpha-readiness),
 keep these verification requirements distinct:
@@ -368,15 +411,12 @@ keep these verification requirements distinct:
   running TF 5.2.4+ build with the readiness fix, the actual startup file loading
   capture before connection, and a successful noninteractive alias preflight.
 - **External SSH:** Establish the remote TF prerequisites and verify the native
-  Windows listener is only `127.0.0.1:8789`. Direct WSS is optional, not an
-  initial recruitment route.
-- **Stage C:** Published v0.5.3 owner checks remain unperformed: fresh Windows
-  install and launch, Mudlet per-profile import and explicit **Local**, or the
-  matching remote server bundle and intended SSH mode; matching fresh character
-  state, a natural vital alert, one approved harmless action, and relaunch
-  without replay. For External SSH also check forward-loss recovery without
-  replay. No disposable guest or approved test character was available.
-  Independent onboarding evidence on each priority path is still required.
+  Windows listener is only `127.0.0.1:8789`. The v0.12.0 owner run verified that
+  bind for its own tunnel; it does not prove other players' configurations.
+  Direct WSS is optional, not an initial recruitment route.
+- **Stage C:** The [v0.12.0 owner checks](#297a---published-artifact-owner-acceptance)
+  are recorded. Independent onboarding evidence on each priority path is
+  still required before widening recruitment.
 
 ## Slice 25 published-artifact live acceptance
 

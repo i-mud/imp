@@ -1173,9 +1173,14 @@ service outcomes and gives connection-specific desktop steps. See
 [implementation status](status.md#296---remote-installer-simplification)
 for evidence and remaining prerequisites.
 
-**29.7 remains open:** Verify the matching published Windows installer and
-server bundle through ordinary play,
-then record independent outcomes on each priority route. Those gates and the
+**29.7a: published-artifact owner acceptance complete.** The owner verified
+[v0.12.0](https://github.com/i-mud/imp/releases/tag/v0.12.0) in ordinary play on
+Local Mudlet, Managed SSH and External SSH, including Managed recovery and a
+live switch to Local. See [status](status.md#297a---published-artifact-owner-acceptance)
+for the evidence and limits.
+
+**29.7b remains open and has not started.** Record independent onboarding
+outcomes on each priority route. The
 [Slice 28 pilot conditions](#slice-28---external-alpha-readiness) are unchanged.
 
 ## Candidate work
