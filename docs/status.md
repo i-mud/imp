@@ -359,8 +359,9 @@ synthetic contexts. No action was sent against stale state during live recovery.
 
 Direct WSS showed fresh intended state after an authorized token rotation. The
 server's credential file had been preserved across upgrade, but the available
-old token did not match it; end-to-end recovery with the original token and
-off-network NAT were not verified. Direct remains outside initial recruitment.
+old token did not match it. End-to-end recovery with the original token,
+Direct actions, and off-network NAT were not tested. Direct remains outside
+initial recruitment.
 
 The owner needed help interpreting an installer checkbox, distinguishing Mudlet
 vital alerts from TinyFugue text matching, and diagnosing the Direct reconnect
@@ -409,7 +410,8 @@ keep these verification requirements distinct:
 
 - **Managed SSH:** Before offering the route, establish host trust, the actual
   running TF 5.2.4+ build with the readiness fix, the actual startup file loading
-  capture before connection, and a successful noninteractive alias preflight.
+  capture before connection, and verify trusted noninteractive native Windows
+  OpenSSH using either a supported alias or structured server-login fields.
 - **External SSH:** Establish the remote TF prerequisites and verify the native
   Windows listener is only `127.0.0.1:8789`. The v0.12.0 owner run verified that
   bind for its own tunnel; it does not prove other players' configurations.
