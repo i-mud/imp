@@ -61,7 +61,8 @@ in `v0.4.0` and was accepted on published artifacts, with a DNS preflight fix in
 `v0.4.1`, plus retained follow-ups. Slice 26 is complete: published `v0.4.6`
 was accepted with TinyFugue 5.2.4. Slice 27 is complete with three separate
 installed Windows acceptance passes on published `v0.5.1`, `v0.5.2`, and
-`v0.5.3`. Slices 28 and 29 have separate open evidence gates.
+`v0.5.3`. Slices 28 and 29 have separate open evidence gates. By owner decision,
+all independent recruitment is paused pending Slice 29.8.
 
 ## ✅ Slice 1 - Bootstrap baseline
 
@@ -1065,6 +1066,11 @@ their own fresh character state during ordinary play without developer help.
    state. Repeated independent stops justify targeted fixes, not an automatic
    setup-wizard project. Direct WSS remains optional.
 
+**Recruitment is paused.** By owner decision, all 28.3 recruitment, including
+Stage A, waits until [29.8](#298---managed-ssh-guided-server-provisioning) is
+published and accepted by the owner on published artifacts. The stage
+conditions above and the completion conditions below are unchanged.
+
 **Completion conditions:** Publish the corrected public paths and feedback
 guidance; use published artifacts for an owner check of each offered route;
 and document pilot outcomes, including at least one previously unfamiliar
@@ -1179,9 +1185,45 @@ Local Mudlet, Managed SSH and External SSH, including Managed recovery and a
 live switch to Local. See [status](status.md#297a---published-artifact-owner-acceptance)
 for the evidence and limits.
 
-**29.7b remains open and has not started.** Record independent onboarding
-outcomes on each priority route. The
+**29.7b is paused and has not started.** By owner decision, independent
+onboarding recruitment on every route, including Slice 28 Stage A, waits until
+29.8 is published and accepted by the owner on published artifacts. When it
+resumes, record independent onboarding outcomes on each priority route. The
 [Slice 28 pilot conditions](#slice-28---external-alpha-readiness) are unchanged.
+
+### 29.8 - Managed SSH guided server provisioning
+
+Planned. A player with a supported remote TinyFugue setup and a trusted,
+noninteractive Windows OpenSSH login installs Imp's matching server release on
+their Linux account from the desktop, after explicit consent, without running
+Linux terminal commands. The desktop first checks the server read-only, installs
+only on a fresh supported host (Debian 12 or later, or Ubuntu 24.04 or later, on
+x86_64), verifies the installation, then uses the existing connection check and
+**Save and connect**. The player still confirms that the intended character's
+vitals change during play.
+
+Guided setup will not upgrade, downgrade, migrate or repair an existing
+installation, change a Direct WSS setup, use sudo, enable lingering, or install
+TinyFugue. Other hosts keep the manual installer. TinyFugue prerequisites stay
+as documented in the [TinyFugue guide](../integrations/tinyfugue/README.md#prerequisites).
+
+Planned safeguards: an installation lock shared by the installer and guided
+setup; an installer mode that refuses anything but a fresh host; a server
+archive digest bound into the matching desktop build and checked before
+publication, alongside the published checksum; and per-attempt records with
+conservative recovery when an attempt was interrupted.
+
+Planned sequence:
+
+1. This roadmap and status update.
+2. Installer foundation: shared lock, fresh-only installation and installation
+   report.
+3. Release artifact binding between the Windows build and the server bundle.
+4. Guided provisioning: native remote check and installation, then the desktop
+   setup flow, reviewed as separate commits in one pull request.
+5. Acceptance: native Windows to Linux candidate acceptance with the same-run
+   candidate server bundle, then owner gameplay acceptance on published
+   artifacts. 29.7b resumes after that acceptance.
 
 ## Candidate work
 
@@ -1366,6 +1408,9 @@ Remaining observed friction includes:
 Prefer removing unnecessary prerequisites or detecting/configuring them
 automatically over adding more documentation, while preserving the existing
 transport and credential boundaries.
+
+[Slice 29.8](#298---managed-ssh-guided-server-provisioning) plans guided Managed
+SSH server installation from the desktop.
 
 ### Platforms
 
