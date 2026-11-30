@@ -51,6 +51,17 @@ pending transaction, and an exact disabled/inactive service with no PID.
 Interruption still exits nonzero; without this proof, connection restoration
 applies. The credential is never changed.
 
+All installer runs for a user serialize on an exclusive `flock` of
+`~/.local/state/imp-install.lock`, taken before the footprint is inspected and
+held until the installer and every child holding its descriptor exit; a caller
+may pass an already-locked descriptor as fd 8. `deploy/host-readiness.sh` owns
+the footprint, the conservative no-symlink path contract, and the fresh-install
+verdict, which is only evaluated while the lock is held. `--fresh-only`
+refuses anything but a verified fresh supported host, skips every gateway and
+`direct-edge` step, and verifies its rollback (startup bytes, units, backups,
+created directories, footprint) before reporting it complete. `--report`
+publishes a write-once result whose failure never undoes a completed install.
+
 Fresh automatic Direct installation delegates the root-managed public edge to
 `imp_relay.direct_edge` (frozen role `direct-edge`): Debian/Ubuntu system-apt Caddy, direct DNS matching assigned
 global IPs or explicitly authorized `--behind-nat` (one global IPv4 A, no AAAA),

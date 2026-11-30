@@ -97,13 +97,13 @@ def test_systemctl_double_signals_its_parent(tmp_path: Path) -> None:
     assert double.has("active", "imp-feed.service")
 
 
-@pytest.mark.skipif(os.getuid() == 0, reason="installer must run as the target non-root user")
-def test_tinyfugue_startup_onboarding(tmp_path: Path) -> None:
-    """Exercise real install.sh without building the frozen runtime."""
+def fixture_bundle(tmp_path: Path) -> Path:
+    """Real install.sh and host-readiness.sh without building the frozen runtime."""
     root = tmp_path / "bundle"
     root.mkdir()
     shutil.copyfile(SCRIPT.parents[1] / "deploy/install.sh", root / "install.sh")
     (root / "install.sh").chmod(0o755)
+    shutil.copyfile(SCRIPT.parents[1] / "deploy/host-readiness.sh", root / "host-readiness.sh")
     (root / "VERSION").write_text("0.0.0+startup.fixture\n")
     (root / "capture.tf").write_text("; capture payload fixture\n")
     (root / "bin").mkdir()
@@ -121,4 +121,24 @@ def test_tinyfugue_startup_onboarding(tmp_path: Path) -> None:
         )
     )
     harness.installer_shims(tmp_path)
-    harness.startup_cases(tmp_path, root, guarded=False)
+    return root
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="installer must run as the target non-root user")
+def test_tinyfugue_startup_onboarding(tmp_path: Path) -> None:
+    harness.startup_cases(tmp_path, fixture_bundle(tmp_path), guarded=False)
+
+
+def host_supported() -> bool:
+    readiness = SCRIPT.parents[1] / "deploy/host-readiness.sh"
+    return subprocess.run(["sh", "-c", '. "$1" && imp_platform_supported', "sh", readiness]).returncode == 0
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="installer must run as the target non-root user")
+@pytest.mark.skipif(
+    not host_supported(), reason="fresh-only admission needs a supported Debian/Ubuntu x86_64 host"
+)
+def test_fresh_only_lock_report_and_rollback(tmp_path: Path) -> None:
+    strace = shutil.which("strace")
+    assert strace or os.environ.get("IMP_REQUIRE_EXEC_TRACE") != "1", "strace is required for the exec trace"
+    harness.fresh_only_cases(tmp_path, fixture_bundle(tmp_path), guarded=False, strace=strace)

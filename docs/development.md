@@ -390,6 +390,17 @@ glibc/libstdc++ ABI floor over
 every bundled ELF. Run these on a clean source tree: the gate builds a
 development-labelled A and must not be used to publish uncommitted code.
 
+The installer acceptance also proves that `install.sh --fresh-only` runs no
+privileged helper by tracing every `execve` of the installed process tree, so
+it needs `strace`; CI sets `IMP_REQUIRE_EXEC_TRACE=1` so a missing `strace`
+fails instead of skipping. Fresh-only acceptance needs a supported Debian 12+
+or Ubuntu 24.04+ x86_64 host. Readiness and path rules are also checked on
+supported and unsupported distributions in containers (Docker required):
+
+```bash
+python scripts/test-host-readiness.py
+```
+
 ## Before pushing
 
 ```bash

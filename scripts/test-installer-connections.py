@@ -18,6 +18,7 @@ Nothing here touches real root, DNS, packages, or the network.
 """
 
 import ctypes
+import fcntl
 import hashlib
 import importlib.util
 import itertools
@@ -124,6 +125,7 @@ case $op in
   is-active) [ -e "$units/active-$unit" ] && exit 0; exit 3 ;;
   is-enabled) [ -e "$units/enabled-$unit" ] && exit 0; exit 1 ;;
   show)
+    if [ -n "${IMP_TEST_SHOW_FAILS-}" ]; then exit 1; fi
     if [ -e "$units/active-$unit" ] || [ -e "$units/enabled-$unit" ] || [ -e "$units/loaded-$unit" ]; then
       echo loaded
     else
@@ -134,14 +136,29 @@ case $op in
       : > "$units/enabled-$name"
       if [ "$now" = yes ]; then : > "$units/active-$name"; fi
     done ;;
-  disable) for name; do rm -f "$units/enabled-$name"; done ;;
+  disable)
+    if [ "${IMP_TEST_FAIL_DISABLE-}" = yes ]; then exit 1; fi
+    for name; do rm -f "$units/enabled-$name"; done ;;
   start | restart)
+    if [ "$op" = restart ] && [ "$unit" = imp-relay.service ] && [ -n "${IMP_TEST_BARRIER-}" ]; then
+      # Rendezvous with the harness: both FIFO opens block until the other side arrives.
+      : > "$IMP_TEST_BARRIER.ready"
+      read -r _ < "$IMP_TEST_BARRIER.release"
+    fi
+    if [ "$op" = restart ] && [ "$unit" = imp-feed.service ] && [ -n "${IMP_TEST_LINGER_CHILD-}" ]; then
+      # A child that inherits the installer's fd 8 and outlives it until the FIFO is written.
+      cat "$IMP_TEST_LINGER_CHILD" > /dev/null 2>&1 < /dev/null &
+    fi
     if [ "$op" = restart ] && [ "${IMP_TEST_FAIL_RESTART-}" = "$unit" ] &&
        { [ ! -e "$units/failed-once" ] || [ "${IMP_TEST_FAIL_RESTORE_RESTART-}" = yes ]; }; then
       : > "$units/failed-once"
       rm -f "$units/active-$unit"
       if [ -e "$units/active-$unit" ]; then seen=active; else seen=inactive; fi
       printf '%s %s\\n' "$unit" "$seen" >> "$units/failure-record"
+      if [ "${IMP_TEST_STATE_FILE-}" = yes ]; then : > "$HOME/.local/state/imp/relay.state"; fi
+      if [ "${IMP_TEST_TAMPER_BACKUP-}" = yes ]; then
+        for backup in "$HOME"/.tfrc.imp-backup.*; do printf 'tampered\\n' >> "$backup"; done
+      fi
       exit 1
     fi
     for name; do : > "$units/active-$name"; done ;;
@@ -749,7 +766,7 @@ class Site:
         }
 
     def pristine(self):
-        return not any((self.home / part).exists() for part in (".local", ".config"))
+        return not any(key in (".local", ".config") for key in home_tree(self.home))
 
     def guarded(self, command, *bundles):
         """Shipping installed process tree under the Landlock EXECUTE guard (developer Python stays outside)."""
@@ -948,8 +965,14 @@ def install_legacy(site, version):
         (site.units / f"active-{unit}").touch()
 
 
+INSTALL_LOCK = ".local/state/imp-install.lock"
+
+
 def home_tree(home):
-    """Every path under home (symlinks unfollowed) with its content or link target."""
+    """Every path under home (symlinks unfollowed) with its content or link target.
+
+    The common install lock, and directories that exist only to hold it, are not
+    installation state: every installer run creates them before any validation."""
     out = {}
     for base, dirs, files in os.walk(home):
         for name in (*dirs, *files):
@@ -957,6 +980,11 @@ def home_tree(home):
             out[str(path.relative_to(home))] = (
                 os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else "dir"
             )
+    if out.get(INSTALL_LOCK, b"") == b"":
+        out.pop(INSTALL_LOCK, None)
+        for parent in (".local/state", ".local"):
+            if out.get(parent) == "dir" and not any(k.startswith(parent + "/") for k in out):
+                del out[parent]
     return out
 
 
@@ -1343,7 +1371,7 @@ def startup_cases(work, bundle, *, guarded=True):
         if kind == "missing-explicit":
             check("Enter an existing TinyFugue startup file" not in result.out,
                   "explicit nonexistent startup prompted instead of failing", result)
-        check(home_tree(s.home) == before and not (s.home / ".local").exists(),
+        check(home_tree(s.home) == before and ".local" not in home_tree(s.home),
               f"{kind} mutated installation before rejection", result)
 
     for original in (hook + b"\n/connect retained\n", b"/connect retained\n" + hook + b"\n",
@@ -1481,6 +1509,359 @@ def startup_cases(work, bundle, *, guarded=True):
     print("TinyFugue startup onboarding: PASS")
 
 
+PRIVILEGED = ("sudo", "su", "doas", "pkexec", "run0")
+LOCK_BUSY = "another Imp installation is in progress"
+
+
+def read_report(path):
+    lines = path.read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines), [line.split("=", 1)[0] for line in lines]
+
+
+REPORT_KEYS = ["format", "version", "mode", "transaction", "exit", "mutation", "rollback", "startup", "hook",
+               "hook_bom", "hook_legacy", "hook_multiple", "services", "relay_health", "linger"]
+
+
+def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
+    """--fresh-only admission, the common install lock, --report and verified rollback.
+
+    Real install.sh, real flock(1)/kernel locks and the real filesystem; user systemd is the
+    file-backed shim. strace (when given) traces every exec of the installed process tree."""
+    serial = itertools.count()
+    original = b"/connect game.example 1234\n/echo retained\n"
+
+    def site():
+        s = Site(work, f"fresh-{next(serial)}")
+        (s.home / ".tfrc").write_bytes(original)
+        (s.home / ".reports").mkdir(mode=0o700)
+        return s
+
+    def tree(s):
+        return {k: v for k, v in home_tree(s.home).items() if not k.startswith(".reports")}
+
+    def lock(s):
+        return s.home / INSTALL_LOCK
+
+    def lock_free(s):
+        with open(lock(s), "rb") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def command(s, args, *, report=None, startup=None, prefix=(), allow=(), outer=()):
+        argv = [str(bundle / "install.sh"), *args]
+        if startup is not False:
+            argv += ["--tf-startup", str(startup or s.home / ".tfrc")]
+        if report:
+            argv += ["--report", str(report)]
+        argv = [*map(str, prefix), *argv]
+        return [*map(str, outer), *(s.guarded(argv, bundle, *allow) if guarded else argv)]
+
+    def run(s, args=("--connection", "ssh", "--fresh-only"), *, extra=None, **kwargs):
+        done = subprocess.run(command(s, args, **kwargs), env=s.env(extra), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
+        return Result(done.returncode, done.stdout)
+
+    def refused(s, result, before, why, rc=3):
+        check(result.rc == rc, f"{why}: expected exit {rc}", result)
+        check(not claims_completion(result), f"{why}: printed success", result)
+        check(tree(s) == before, f"{why}: changed HOME before refusing", result)
+
+    def gateway_verbs(s):
+        calls = (s.units / "calls.log").read_text().splitlines() if (s.units / "calls.log").exists() else []
+        return [c for c in calls if "imp-gateway.service" in c and c.split()[0] in ("stop", "disable", "start",
+                                                                                      "restart", "enable")]
+
+    # --- argument contract
+    for args, why in ((("--connection", "none", "--fresh-only"), "--connection none"),
+                      (("--connection", "ssh", "--fresh-only", "--no-start"), "--no-start"),
+                      (("--fresh-only",), "missing --connection")):
+        s = site()
+        before = tree(s)
+        refused(s, run(s, args), before, f"fresh-only with {why}", rc=1)
+    s = site()
+    before = tree(s)
+    refused(s, run(s, startup=False), before, "fresh-only without --tf-startup", rc=1)
+
+    # --- fresh success, then refusal of the now-existing installation
+    s = site()
+    report = s.home / ".reports/first"
+    result = run(s, report=report)
+    check_receipt(result, SERVICES_ACTIVE, SSH_SELECTED)
+    check((s.home / ".tfrc").read_bytes() == b"/load ~/.config/imp/capture.tf\n" + original,
+          "fresh-only did not insert the hook", result)
+    values, keys = read_report(report)
+    check(keys == REPORT_KEYS and values["mode"] == "fresh_only" and values["transaction"] == "completed"
+          and values["exit"] == "0" and values["mutation"] == "started" and values["rollback"] == "not_needed"
+          and values["startup"] == "modified" and values["hook"] == "inserted" and values["services"] == "active"
+          and values["relay_health"] == "answered" and values["linger"] in ("yes", "no", "unknown"),
+          f"fresh-only success report wrong: {values}", result)
+    check(not gateway_verbs(s), "fresh-only touched the gateway unit", result)
+    check(lock_free(s), "lock still held after the installer exited", result)
+    before, snap = tree(s), s.snapshot()
+    second = s.home / ".reports/second"
+    result = run(s, report=second)
+    check(result.rc == 3 and "fresh-only installation refused: existing_installation" in result.out
+          and tree(s) == before and s.snapshot() == snap, "existing installation was not refused unchanged", result)
+    values, _ = read_report(second)
+    check(values["exit"] == "3" and values["mutation"] == "none" and values["transaction"] == "not_completed"
+          and values["rollback"] == "not_needed" and values["hook"] == "not_reached",
+          f"refusal report wrong: {values}", result)
+
+    # --- conflicting, indeterminate and unsafe states are refused before any change
+    def minimal_path(s, missing):
+        directory = s.root / f"minimal-bin-{missing}"
+        directory.mkdir()
+        for base in os.environ["PATH"].split(":"):
+            if not os.path.isdir(base):
+                continue
+            for entry in os.scandir(base):
+                target = directory / entry.name
+                if entry.name != missing and not target.exists() and not target.is_symlink():
+                    target.symlink_to(entry.path)
+        return directory
+
+    def recovery_backup(s):
+        (s.home / ".local/share/imp/.install-backup.4242").mkdir(parents=True)
+
+    def provision_link(s):
+        (s.home / "elsewhere").mkdir()
+        (s.home / ".imp-provision").symlink_to(s.home / "elsewhere")
+
+    for verdict, prepare, extra in (
+        ("existing_installation", lambda s: s.set_gateway(enabled=True), None),
+        ("existing_installation", lambda s: s.set_gateway(loaded=True), None),
+        ("indeterminate", lambda s: None, {"IMP_TEST_SHOW_FAILS": "1"}),
+        ("needs_recovery", recovery_backup, None),
+        ("unsafe_paths", provision_link, None),
+        ("missing_prerequisites", lambda s: None, "setsid"),
+    ):
+        s = site()
+        prepare(s)
+        allow = ()
+        if extra == "setsid":
+            minimal = minimal_path(s, "setsid")
+            extra, allow = {"PATH": f"{work / 'shims'}:{minimal}"}, (minimal,)
+        before = tree(s)
+        result = run(s, extra=extra, report=s.home / ".reports/r", allow=allow)
+        refused(s, result, before, verdict)
+        check(f"fresh-only installation refused: {verdict}" in result.out, f"wrong verdict for {verdict}", result)
+        check(read_report(s.home / ".reports/r")[0]["mutation"] == "none", f"{verdict}: report claims mutation",
+              result)
+        check(not gateway_verbs(s), f"{verdict}: touched the gateway unit", result)
+
+    # --- unsafe lock paths: refused with 76, lock file never followed or created elsewhere
+    for label in ("state-link", "lock-link", "group-writable"):
+        s = site()
+        if label == "state-link":
+            (s.home / "real-state").mkdir()
+            (s.home / ".local").mkdir()
+            (s.home / ".local/state").symlink_to(s.home / "real-state")
+        elif label == "lock-link":
+            (s.home / ".local/state").mkdir(parents=True)
+            lock(s).symlink_to(s.home / "lock-target")
+        else:
+            (s.home / ".local").mkdir(mode=0o777)
+            (s.home / ".local").chmod(0o777)
+        before = tree(s)
+        result = run(s)
+        refused(s, result, before, f"unsafe lock {label}", rc=76)
+        check("unsafe Imp install lock path" in result.out and not (s.home / "lock-target").exists()
+              and not any((s.home / "real-state").iterdir() if (s.home / "real-state").exists() else ()),
+              f"unsafe lock {label} was followed", result)
+
+    # --- startup files reached through links are refused, never edited
+    s = site()
+    (s.home / "real.tf").write_bytes(original)
+    (s.home / "linked.tf").symlink_to(s.home / "real.tf")
+    before = tree(s)
+    result = run(s, startup=s.home / "linked.tf")
+    refused(s, result, before, "symlinked startup", rc=1)
+    check("startup path is a symbolic link" in result.out, "symlinked startup reason missing", result)
+    s = site()
+    (s.home / "real-dir").mkdir()
+    (s.home / "real-dir/startup.tf").write_bytes(original)
+    (s.home / "linked-dir").symlink_to(s.home / "real-dir")
+    before = tree(s)
+    refused(s, run(s, startup=s.home / "linked-dir/startup.tf"), before, "startup under a linked directory", rc=1)
+
+    # --- report path contract
+    for label in ("exists", "directory", "relative"):
+        s = site()
+        target = s.home / ".reports/r"
+        if label == "exists":
+            target.write_text("earlier\n")
+        elif label == "directory":
+            target.mkdir()
+        before = tree(s)
+        result = run(s, report="reports/r" if label == "relative" else target)
+        refused(s, result, before, f"report path {label}", rc=1)
+        check("--report must be" in result.out, f"report path {label} reason missing", result)
+
+    # --- the common lock: independent holders, inherited descriptions and lifetime
+    s = site()
+    lock(s).parent.mkdir(parents=True)
+    with open(lock(s), "a+b") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = tree(s)
+        for args in (("--connection", "ssh", "--fresh-only"), ("--connection", "none", "--no-start")):
+            result = run(s, args, report=s.home / ".reports/busy")
+            refused(s, result, before, f"independent holder ({args[1]})", rc=75)
+            check(LOCK_BUSY in result.out, "busy reason missing", result)
+            values, _ = read_report(s.home / ".reports/busy")
+            check(values["exit"] == "75" and values["mutation"] == "none", f"busy report wrong: {values}", result)
+            (s.home / ".reports/busy").unlink()
+        # An inherited fd 8 open on the lock file is a different open file description: still refused.
+        opener = ("bash", "-c", 'exec 8<>"$0" && exec "$@"', lock(s))
+        result = run(s, prefix=opener)
+        refused(s, result, before, "inherited unlocked description while another holds the lock", rc=75)
+    check(lock_free(s), "lock not released after refusals", None)
+
+    # The provisioning runner's case: fd 8 already locked by the parent's description is reused.
+    owner = ("bash", "-c", 'exec 8<>"$0" && flock -n 8 && exec "$@"', lock(s))
+    result = run(s, prefix=owner, report=s.home / ".reports/inherited")
+    check_receipt(result, SERVICES_ACTIVE)
+    check(read_report(s.home / ".reports/inherited")[0]["transaction"] == "completed",
+          "inherited locked description did not complete", result)
+
+    # Serialization throughout the protected operation, and no early release to surviving children.
+    s = site()
+    barrier = s.root / "barrier"
+    for suffix in (".ready", ".release"):
+        os.mkfifo(f"{barrier}{suffix}")
+    linger = s.root / "linger"
+    os.mkfifo(linger)
+    process = subprocess.Popen(command(s, ("--connection", "ssh", "--fresh-only"), report=s.home / ".reports/r"),
+                               env=s.env({"IMP_TEST_BARRIER": str(barrier), "IMP_TEST_LINGER_CHILD": str(linger)}),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        with open(f"{barrier}.ready", "rb") as ready:  # blocks until the installer is mid-activation
+            ready.read()
+        check(not lock_free(s), "lock not held during the protected operation", None)
+        result = run(s, ("--connection", "none", "--no-start"))
+        check(result.rc == 75 and LOCK_BUSY in result.out, "concurrent installer was not refused", result)
+        with open(f"{barrier}.release", "w") as release:
+            release.write("go\n")
+        out, _ = process.communicate(timeout=600)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    result = Result(process.returncode, out)
+    check_receipt(result, SERVICES_ACTIVE)
+    check(not lock_free(s), "lock released while a child holding fd 8 survived the installer", result)
+    with open(linger, "w") as child:
+        child.write("exit\n")
+    signal.alarm(120)  # hang guard only; the blocking flock returns when the child exits
+    with open(lock(s), "rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    signal.alarm(0)
+
+    # --- verified rollback and its failure modes
+    def failed_install(extra, why):
+        s = site()
+        before = tree(s)
+        pre = (s.home / ".tfrc").read_bytes()
+        result = run(s, extra={"IMP_TEST_FAIL_RESTART": "imp-feed.service", **extra},
+                     report=s.home / ".reports/r")
+        check(result.rc != 0 and not claims_completion(result) and (s.units / "failed-once").exists(),
+              f"{why}: activation failure not reached", result)
+        values, keys = read_report(s.home / ".reports/r")
+        check(keys == REPORT_KEYS and values["transaction"] == "not_completed" and values["mutation"] == "started"
+              and values["exit"] == str(result.rc), f"{why}: failure report wrong: {values}", result)
+        return s, before, pre, values, result
+
+    s, before, pre, values, result = failed_install({}, "verified rollback")
+    check(values["rollback"] == "complete" and values["startup"] == "restored", f"rollback report: {values}", result)
+    check(tree(s) == before and (s.home / ".tfrc").read_bytes() == pre, "verified rollback left changes", result)
+    check(not any(p.name.startswith(("enabled-imp", "active-imp")) for p in s.units.iterdir()),
+          "verified rollback left units enabled or active", result)
+    check(lock_free(s), "lock held after rollback", result)
+
+    s, _, pre, values, result = failed_install({"IMP_TEST_FAIL_DISABLE": "yes"}, "unconfirmed services")
+    check(values["rollback"] == "services_unconfirmed" and (s.home / ".tfrc").read_bytes() == pre
+          and list((s.home / ".local/share/imp").glob(".install-backup.*")),
+          f"unconfirmed services did not retain evidence: {values}", result)
+
+    s, _, _, values, result = failed_install({"IMP_TEST_STATE_FILE": "yes"}, "undeletable created directory")
+    check(values["rollback"] == "incomplete" and (s.home / ".local/state/imp/relay.state").exists()
+          and "rollback could not be verified" in result.out,
+          f"leftover service state was reported as complete: {values}", result)
+
+    s, _, pre, values, result = failed_install({"IMP_TEST_TAMPER_BACKUP": "yes"}, "unverifiable startup")
+    backups = list(s.home.glob(".tfrc.imp-backup.*"))
+    check(values["rollback"] == "incomplete" and values["startup"] == "unknown" and len(backups) == 1
+          and backups[0].read_bytes() == pre + b"tampered\n" and list((s.home / ".local/share/imp").glob(".install-backup.*")),
+          f"unverified startup restoration discarded evidence: {values}", result)
+
+    # --- report publication failures never undo or misdescribe the installation
+    s = site()
+    (s.home / ".reports").chmod(0o500)
+    result = run(s, report=s.home / ".reports/r")
+    (s.home / ".reports").chmod(0o700)
+    check(result.rc == 4 and "installed, but the report could not be written" in result.out
+          and (s.home / ".local/share/imp/current").is_symlink() and (s.units / "active-imp-relay.service").exists(),
+          "report-write failure undid or hid a completed installation", result)
+    check(not (s.home / ".reports/r").exists() and not list((s.home / ".reports").iterdir()),
+          "failed report publication left partial files", result)
+    s = site()
+    (s.home / ".reports").chmod(0o500)
+    result = run(s, extra={"IMP_TEST_FAIL_RESTART": "imp-feed.service"}, report=s.home / ".reports/r")
+    (s.home / ".reports").chmod(0o700)
+    check(result.rc not in (0, 4) and "the installation report could not be written" in result.out,
+          "report-write failure changed a failed installation's status", result)
+
+    # A directory appearing at the report path mid-run cannot redirect publication into it.
+    s = site()
+    barrier = s.root / "barrier"
+    for suffix in (".ready", ".release"):
+        os.mkfifo(f"{barrier}{suffix}")
+    target = s.home / ".reports/r"
+    process = subprocess.Popen(command(s, ("--connection", "ssh", "--fresh-only"), report=target),
+                               env=s.env({"IMP_TEST_BARRIER": str(barrier)}), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        with open(f"{barrier}.ready", "rb") as ready:
+            ready.read()
+        target.mkdir()
+        with open(f"{barrier}.release", "w") as release:
+            release.write("go\n")
+        out, _ = process.communicate(timeout=600)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    check(process.returncode == 4 and target.is_dir() and not list(target.iterdir()),
+          "report publication followed a directory at the report path", Result(process.returncode, out))
+
+    # --- positive no-privilege evidence: every exec of the installed process tree is traced
+    if strace is not None:
+        s = site()
+        privileged = s.root / "privileged"
+        privileged.mkdir()
+        log = s.root / "privileged.log"
+        for name in PRIVILEGED:
+            (privileged / name).write_text(f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "{log}"\nexit 1\n')
+            (privileged / name).chmod(0o755)
+        trace = s.root / "exec.trace"
+        result = run(s, extra={"PATH": f"{privileged}:{work / 'shims'}:{os.environ['PATH']}"},
+                     outer=(strace, "-f", "-qq", "-s", "4096", "-e", "trace=execve,execveat", "-o", trace),
+                     allow=(privileged,))
+        check_receipt(result, SERVICES_ACTIVE)
+        execs = [line for line in trace.read_text().splitlines() if "execve" in line]
+        paths = [m[1] for line in execs if (m := re.search(r'execve(?:at)?\((?:\d+, )?"([^"]*)"', line))]
+        check(any(p.endswith("/install.sh") for p in paths) and any(p.endswith("/bin/imp-server") for p in paths)
+              and any(p.endswith("/systemctl") for p in paths), "exec trace did not observe the installer tree", result)
+        offenders = [p for p in paths if os.path.basename(p) in PRIVILEGED]
+        offenders += [line for line in execs if "direct-edge" in line]
+        check(not offenders and not log.exists(),
+              f"fresh-only executed a privileged or edge helper: {offenders[:3]}", result)
+        print(f"fresh-only exec trace: {len(paths)} execve calls, none privileged or direct-edge")
+    print("fresh-only installation, install lock and reports: PASS")
+
+
 def installer_shims(work):
     shims = work / "shims"
     shims.mkdir()
@@ -1534,6 +1915,11 @@ def edge_fixture_bundle(bundle, work, name):
 def run_all(work, shipping, next_shipping):
     shims = installer_shims(work)
     startup_cases(work, shipping)
+    strace = shutil.which("strace")
+    if strace is None:
+        check(os.environ.get("IMP_REQUIRE_EXEC_TRACE") != "1", "strace is required for the no-privilege exec trace")
+        print("fresh-only exec trace: SKIPPED (strace not installed)")
+    fresh_only_cases(work, shipping, strace=strace)
     bundle = edge_fixture_bundle(shipping, work / "fixtures", "bundle")
     next_bundle = edge_fixture_bundle(next_shipping, work / "fixtures", "next") if next_shipping else None
     uid = os.getuid()

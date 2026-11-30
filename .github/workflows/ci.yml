@@ -13,6 +13,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    env:
+      # Fresh-only installs must prove, by tracing every exec, that they run no privileged helper.
+      IMP_REQUIRE_EXEC_TRACE: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -49,9 +52,17 @@ jobs:
           --from "${{ github.event.pull_request.base.sha }}"
           --to "${{ github.event.pull_request.head.sha }}"
 
+      - name: Install exec-trace prerequisite
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq strace
+
       - run: uv sync --locked --project services/relay --managed-python
       - run: uv sync --locked --project integrations/tinyfugue
       - run: npm run check
+
+      - name: Test host readiness on supported and unsupported distributions
+        run: python scripts/test-host-readiness.py
 
       - name: Test quick-start server acquisition
         run: python scripts/test-server-acquisition.py

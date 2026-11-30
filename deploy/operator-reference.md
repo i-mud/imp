@@ -250,6 +250,46 @@ runtime by the installer. The option does not turn off a retained Direct edge
 or skip eligible owned edge-policy migration. At a later upgrade, again pass
 `--tf-startup` if your normal launcher uses an alternate file.
 
+### Installation lock
+
+Every `install.sh` run holds an exclusive lock on
+`~/.local/state/imp-install.lock` from before it inspects the existing
+installation until it exits, so two runs for the same user cannot interleave.
+A second run exits with status 75 and changes nothing; retry after the first
+finishes. The lock file itself is not installation state. If the lock path, or
+`~/.local/state` in a fresh-only run, is a link or is writable by other users,
+the installer exits with status 76. Installers from v0.12.0 and earlier do not
+take this lock: don't run an older installer while a newer one is running.
+
+### Fresh-only installation and reports
+
+`--fresh-only` (advanced) installs only where it can verify, while holding the
+lock, that no Imp installation exists: no Imp files, links or units, no Direct
+edge marker, no leftover rollback backups, a reachable user manager, and the
+standard tools guided setup relies on (including `curl`, `flock`, `setsid`
+and `timeout`). It
+requires `--connection ssh` and an explicit `--tf-startup` file that is not a
+link and whose directories are not links, and it supports only Debian 12+ or
+Ubuntu 24.04+ on x86_64 with glibc 2.36+. Anything else, including state it
+can't determine, is refused with status 3 before any change. It never stops or
+disables the Direct gateway and never runs the Direct edge helper or `sudo`.
+
+If a fresh-only installation fails, rollback is reported complete only after
+the startup file holds its original bytes, the Imp units are gone from the user
+manager, the backups are removed and the directories this run created are gone,
+leaving no installation footprint. Otherwise the installer keeps the remaining
+files and backups for review and reports the rollback as incomplete.
+
+`--report FILE` writes one machine-readable result when the installer exits.
+FILE must be an absolute path under your home directory that doesn't exist yet,
+in a directory that is not a link and is not writable by other users. The
+report separates whether the installation completed (`transaction`) from
+whether anything was changed (`mutation`), the rollback outcome, what happened
+to the startup file (`startup`, `hook`) and service checks. It describes; it
+never changes the installation. If an otherwise successful installation can't
+publish its report, the installer exits with status 4 and leaves the
+installation in place.
+
 **Managed**, **External**, **Direct**, and **Local** are desktop choices, not
 four server installation modes.
 

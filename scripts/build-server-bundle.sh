@@ -190,6 +190,7 @@ for role in relay gateway feed feed-watch action-consumer direct-wss direct-edge
 done
 
 cp "$ROOT/deploy/install.sh" "$BUNDLE_DIR/install.sh"
+cp "$ROOT/deploy/host-readiness.sh" "$BUNDLE_DIR/host-readiness.sh"
 cp "$ROOT/integrations/tinyfugue/imp.tf" "$BUNDLE_DIR/capture.tf"
 
 cp \
@@ -236,7 +237,7 @@ PY_BUILD_INFO
 (
   cd "$BUNDLE_DIR"
   {
-    printf '%s\n' VERSION BUILD_INFO.json install.sh capture.tf systemd/*.service
+    printf '%s\n' VERSION BUILD_INFO.json install.sh host-readiness.sh capture.tf systemd/*.service
     find bin -type f | LC_ALL=C sort
   } | xargs -d '\n' sha256sum > SHA256SUMS
 )
@@ -245,7 +246,8 @@ PY_BUILD_INFO
 "$BUNDLE_DIR/bin/imp-server" bundle-check "$BUNDLE_DIR"
 "$BUNDLE_DIR/bin/imp-server" runtime-check "$VERSION"
 
-rm -f -- "$ARCHIVE" "$ARCHIVE.sha256"
+MANIFEST="$OUTPUT_DIR/server-archive.env"
+rm -f -- "$ARCHIVE" "$ARCHIVE.sha256" "$MANIFEST"
 
 tar \
   -C "$WORK_DIR" \
@@ -258,6 +260,14 @@ tar \
     > "$(basename "$ARCHIVE").sha256"
 )
 
+# Release binding input: identifies this exact archive and the space its installation needs.
+read -r ARCHIVE_SHA256 _ < "$ARCHIVE.sha256"
+ARCHIVE_BYTES="$(stat -c %s -- "$ARCHIVE")"
+EXTRACTED_BYTES="$(tar -tvzf "$ARCHIVE" | awk '{ bytes += $3 } END { print bytes + 0 }')"
+printf 'IMP_SERVER_VERSION=%s\nIMP_SERVER_ARCHIVE=%s\nIMP_SERVER_ARCHIVE_SHA256=%s\nIMP_SERVER_ARCHIVE_BYTES=%s\nIMP_SERVER_EXTRACTED_BYTES=%s\n' \
+  "$VERSION" "$(basename "$ARCHIVE")" "$ARCHIVE_SHA256" "$ARCHIVE_BYTES" "$EXTRACTED_BYTES" > "$MANIFEST"
+
 printf '\nBuilt Imp server bundle:\n'
 printf '  %s\n' "$ARCHIVE"
 printf '  %s.sha256\n' "$ARCHIVE"
+printf '  %s\n' "$MANIFEST"
