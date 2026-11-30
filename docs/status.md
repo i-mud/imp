@@ -368,7 +368,8 @@ vital alerts from TinyFugue text matching, and diagnosing the Direct reconnect
 message. Time to live state was not measured. Two
 [hosted Windows SSH-status failures](https://github.com/i-mud/imp/actions/runs/46304657277/job/141477224740)
 remain unexplained and are separate from the previously corrected immediate TCP
-refusal assertion. No independent player was contacted; 29.7b has not started.
+refusal assertion. No independent player was contacted; 29.7b has not started
+and, by owner decision, is paused pending 29.8.
 
 ## Slice 28 — External Alpha Readiness
 
@@ -394,7 +395,7 @@ shows the published v0.5.3 frontend rendered in Chromium with synthetic data,
 not an installed Windows session. Public issue forms accept Local reports and
 player feedback without requiring logs.
 
-**28.3: the screened local Mudlet cohort may start; recruitment has not begun.**
+**28.3: recruitment has not begun and is paused by owner decision pending 29.8.**
 Prior live integration and published-release acceptance support this limited
 pilot, not a claim of independent clean-install success. Stage A needs neither
 a new disposable Windows guest nor another owner acceptance pass. No tester
