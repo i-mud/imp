@@ -61,6 +61,12 @@ jobs:
       - run: uv sync --locked --project integrations/tinyfugue
       - run: npm run check
 
+      - name: Test release pairing and optimized binding marker
+        run: |
+          python scripts/release-pairing.py --self-test
+          rustc --edition=2021 --test apps/desktop/src-tauri/build.rs -o "$RUNNER_TEMP/imp-server-binding-test"
+          "$RUNNER_TEMP/imp-server-binding-test"
+
       - name: Test host readiness on supported and unsupported distributions
         run: python scripts/test-host-readiness.py
 
