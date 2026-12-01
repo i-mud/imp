@@ -250,6 +250,74 @@ runtime by the installer. The option does not turn off a retained Direct edge
 or skip eligible owned edge-policy migration. At a later upgrade, again pass
 `--tf-startup` if your normal launcher uses an alternate file.
 
+### Installation lock
+
+Every `install.sh` run holds an exclusive lock on
+`~/.local/state/imp-install.lock` from before it inspects the existing
+installation until it exits, so two runs for the same user cannot interleave.
+A second run exits with status 75; retry after the first finishes. The lock
+file itself is not installation state. An unsafe lock location exits with
+status 76. Standard installs can still use safely owned linked lock directories;
+fresh-only installs refuse linked ancestors. Installers from v0.12.0 and
+earlier do not take this lock; don't run one alongside a newer installer.
+
+### Fresh-only installation and reports
+
+`--fresh-only` (advanced) requires `--connection ssh`, an explicit
+`--tf-startup`, and Debian 12+ or Ubuntu 24.04+ on x86_64 with glibc 2.36+.
+Under the install lock, it checks that the user manager can confirm the Imp
+units are absent and that there are no Imp files, links, Direct edge marker,
+or unresolved rollback backups. It also checks the destination directories
+and their ancestors, including `~/.config`, `~/.config/systemd/user`,
+`~/.local/share`, `~/.local/state` and `~/.local/bin`. Missing directories
+are allowed; inaccessible or ambiguous state is not. Imp refuses to modify
+a startup file reached through a symbolic link. It never uses `sudo`, runs
+the Direct edge helper, or stops or disables the Direct gateway.
+
+Fresh-only readiness reads the user manager's `UnitPath` only to confirm that
+`systemctl --user enable` will write to `~/.config/systemd/user`: that
+directory must be the manager's persistent unit directory, immediately after
+its control and runtime override directories. A redirected `XDG_CONFIG_HOME`
+or `SYSTEMD_UNIT_PATH`, or an unrecognized order, is refused.
+
+The strict path checks reject group- or other-writable paths and extended
+ACLs, including default ACLs. A group named after the login is not proof of
+exclusive membership. On Debian or Ubuntu systems using umask `002`, this
+may require the owner to review the permissions on their own directories
+before retrying. Imp doesn't change existing permissions to pass readiness.
+
+Fresh-only rollback is complete only after verifying the original startup
+bytes, unit absence, removal of directories created by the run, and absence
+of an installation footprint. Until then, the startup backup and available
+installer recovery evidence are retained. For an incomplete rollback,
+inspect `~/.imp-install-rollback.*`, any `*.imp-backup.*` next to the startup
+file, and the paths named by the installer. Do not remove recovery evidence
+or retry before reviewing the remaining state.
+
+`--report FILE` writes a result on exit. FILE must be an absolute path
+under your home directory that doesn't exist yet, in an existing safe
+directory. It separates transaction completion, mutation, rollback, startup
+and service results. `version=unknown` means the exit preceded bundle-version
+validation; it never attests to a completed installation or verified rollback.
+
+On failure, `rollback=complete` means the applicable restoration checks
+passed. Standard mode does not verify a clean footprint; `retained` means
+the installer deliberately left state, such as a Direct credential and its
+runtime or a committed SSH transition. `incomplete` means restoration failed
+or was not established; `services_unconfirmed` identifies unconfirmed service
+restoration. `not_needed` applies when the transaction completed or did not
+start mutating the installation.
+
+The installer flushes the temporary report before linking it into place,
+then flushes the containing directory. If either step fails after a
+successful install, it exits with status 4 and leaves the installation in
+place. A pre-publication failure leaves no report from this run. A
+directory-flush failure can leave a visible report with
+`transaction=completed` and `exit=0`; its crash durability is unconfirmed.
+After a failed installation, report failures preserve the original exit
+status. An automation caller must not infer durable publication from
+visibility or from a nonzero process status.
+
 **Managed**, **External**, **Direct**, and **Local** are desktop choices, not
 four server installation modes.
 

@@ -129,6 +129,20 @@ printf 'directory=%s\n' "$BUNDLE_DIR"
   cd "$BUNDLE_DIR"
   sha256sum -c SHA256SUMS
 )
+grep -Eq '^[0-9a-f]{64}  host-readiness\.sh$' "$BUNDLE_DIR/SHA256SUMS" ||
+  die "bundle inventory does not list host-readiness.sh"
+
+MANIFEST="$(dirname "$ARCHIVE")/server-archive.env"
+if [[ -f "$MANIFEST" ]]; then
+  expected_manifest="$(printf 'IMP_SERVER_VERSION=%s\nIMP_SERVER_ARCHIVE=%s\nIMP_SERVER_ARCHIVE_SHA256=%s\nIMP_SERVER_ARCHIVE_BYTES=%s\nIMP_SERVER_EXTRACTED_BYTES=%s' \
+    "$VERSION" "$(basename "$ARCHIVE")" "$(sha256sum "$ARCHIVE" | cut -d' ' -f1)" "$(stat -c %s "$ARCHIVE")" \
+    "$(tar -tvzf "$ARCHIVE" | awk '{ bytes += $3 } END { print bytes + 0 }')")"
+  [[ "$(< "$MANIFEST")" == "$expected_manifest" ]] ||
+    die "server-archive.env does not describe $ARCHIVE"
+  printf 'archive manifest: matches the archive\n'
+else
+  printf 'archive manifest: none beside %s (archives built before the manifest existed)\n' "$ARCHIVE"
+fi
 
 assert_no_debris() {
   local home="$1"
@@ -157,11 +171,22 @@ printf '/echo existing TinyFugue startup\n' > "$HOME_DIR/.tfrc"
 
 HOME="$HOME_DIR" \
   guarded "$BUNDLE_DIR/install.sh" \
-  --no-start --connection none
+  --no-start --connection none --report "$HOME_DIR/install-report"
 
 HOME="$HOME_DIR" \
   guarded "$BUNDLE_DIR/install.sh" \
-  --no-start --connection none
+  --no-start --connection none --report "$HOME_DIR/reinstall-report"
+
+for report in install-report reinstall-report; do
+  grep -Fxq "version=$VERSION" "$HOME_DIR/$report" &&
+    grep -Fxq 'mode=standard' "$HOME_DIR/$report" &&
+    grep -Fxq 'transaction=completed' "$HOME_DIR/$report" &&
+    grep -Fxq 'services=not_started' "$HOME_DIR/$report" ||
+    die "standard $report is wrong: $(< "$HOME_DIR/$report")"
+done
+grep -Fxq 'hook=inserted' "$HOME_DIR/install-report" && grep -Fxq 'hook=exact' "$HOME_DIR/reinstall-report" ||
+  die "standard reports did not record the hook outcome"
+rm -- "$HOME_DIR/install-report" "$HOME_DIR/reinstall-report"
 
 EXPECTED_RELEASE="$HOME_DIR/.local/share/imp/releases/$VERSION"
 

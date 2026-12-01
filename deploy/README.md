@@ -170,6 +170,11 @@ If TinyFugue is already running, follow the
 [live-session hook reload instructions](../integrations/tinyfugue/README.md#running-normal-production-path);
 copying the hook doesn't reload the running process.
 
+Only one installer run per user proceeds at a time; see the
+[installation lock](operator-reference.md#installation-lock). For an install
+that must refuse any existing or uncertain installation, see the advanced
+[fresh-only installation](operator-reference.md#fresh-only-installation-and-reports).
+
 ## Further reference
 
 - <a name="automatic-direct-public-edge"></a>[Automatic Direct public edge](direct-wss.md): public server and residential NAT setup.
