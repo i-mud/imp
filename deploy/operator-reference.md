@@ -268,10 +268,10 @@ earlier do not take this lock; don't run one alongside a newer installer.
 Under the install lock, it checks that the user manager can confirm the Imp
 units are absent and that there are no Imp files, links, Direct edge marker,
 or unresolved rollback backups. It also checks the destination directories
-and their ancestors, including `.config`, `.config/systemd/user`,
-`.local/share`, `.local/state` and `.local/bin`. Missing directories are
-allowed; inaccessible or ambiguous state is not. It refuses to modify a
-startup file reached through a symbolic link. It never uses `sudo`, runs
+and their ancestors, including `~/.config`, `~/.config/systemd/user`,
+`~/.local/share`, `~/.local/state` and `~/.local/bin`. Missing directories
+are allowed; inaccessible or ambiguous state is not. Imp refuses to modify
+a startup file reached through a symbolic link. It never uses `sudo`, runs
 the Direct edge helper, or stops or disables the Direct gateway.
 
 The strict path checks reject group- or other-writable paths and extended
