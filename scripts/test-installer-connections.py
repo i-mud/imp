@@ -111,11 +111,13 @@ printf '%s\\n' "$*" >> "$units/calls.log"
 op=${1-}
 if [ $# -gt 0 ]; then shift; fi
 now=no
+keyed=no
 count=$#
 while [ "$count" -gt 0 ]; do
   arg=$1; shift; count=$((count - 1))
   case $arg in
     --now) now=yes ;;
+    --property=LoadState,ActiveState,UnitFileState) keyed=yes ;;
     --*) ;;
     *) set -- "$@" "$arg" ;;
   esac
@@ -125,20 +127,43 @@ case $op in
   is-active) [ -e "$units/active-$unit" ] && exit 0; exit 3 ;;
   is-enabled) [ -e "$units/enabled-$unit" ] && exit 0; exit 1 ;;
   show)
+    if [ -z "$unit" ]; then
+      if [ "${IMP_TEST_MANAGER_CONFIG_ALT-}" = yes ]; then printf '%s/alternate/systemd/user\\n' "$HOME"; exit 0; fi
+      printf '%s/.config/systemd/user.control %s/.config/systemd/user /etc/systemd/user\\n' "$HOME" "$HOME"
+      exit 0
+    fi
     if [ -n "${IMP_TEST_SHOW_FAILS-}" ]; then exit 1; fi
-    if [ -e "$units/active-$unit" ] || [ -e "$units/enabled-$unit" ] || [ -e "$units/loaded-$unit" ]; then
-      echo loaded
+    if [ "$keyed" = yes ]; then
+      response=${IMP_TEST_SHOW_RESPONSE-}
+      if [ -e "$units/failed-once" ]; then response=${IMP_TEST_ROLLBACK_SHOW_RESPONSE-$response}; fi
+      case "$response" in
+        empty) exit 0 ;;
+        malformed) printf 'LoadState=not-found\\nActiveState=inactive\\nUnitFileState=bogus\\n'; exit 0 ;;
+        failed) exit 1 ;;
+      esac
+    fi
+    load=not-found active=inactive enabled=
+    if [ -e "$units/active-$unit" ]; then load=loaded active=active; fi
+    if [ -e "$units/enabled-$unit" ]; then load=loaded enabled=enabled; fi
+    if [ -e "$units/loaded-$unit" ]; then load=loaded; fi
+    if [ "$keyed" = yes ]; then
+      printf 'LoadState=%s\\nActiveState=%s\\nUnitFileState=%s\\n' "$load" "$active" "$enabled"
     else
-      echo not-found
+      printf '%s\\n' "$load"
     fi ;;
   enable)
     for name; do
+      if [ -d "$HOME/.config/systemd/user/default.target.wants" ]; then
+        ln -sfn "../$name" "$HOME/.config/systemd/user/default.target.wants/$name" || exit 1
+      fi
       : > "$units/enabled-$name"
       if [ "$now" = yes ]; then : > "$units/active-$name"; fi
     done ;;
   disable)
     if [ "${IMP_TEST_FAIL_DISABLE-}" = yes ]; then exit 1; fi
-    for name; do rm -f "$units/enabled-$name"; done ;;
+    for name; do
+      rm -f "$units/enabled-$name" "$HOME/.config/systemd/user/default.target.wants/$name"
+    done ;;
   start | restart)
     if [ "$op" = restart ] && [ "$unit" = imp-relay.service ] && [ -n "${IMP_TEST_BARRIER-}" ]; then
       # Rendezvous with the harness: both FIFO opens block until the other side arrives.
@@ -195,6 +220,21 @@ case "${{3-}}" in
     if [ "${{IMP_TEST_RESTORE_COPY_FAILURE-}}" = yes ]; then exit 1; fi ;;
 esac
 exec {shutil.which("cp")} "$@"
+"""
+
+SYNC_SHIM = f"""#!/bin/sh
+case "${{IMP_TEST_SYNC_FAILURE-}}:${{2-}}" in
+  file:"$HOME"/.reports/r.* | directory:"$HOME"/.reports) exit 1 ;;
+esac
+exec {shutil.which("sync")} "$@"
+"""
+
+RMDIR_SHIM = f"""#!/bin/sh
+{shutil.which("rmdir")} "$@" || exit $?
+if [ "${{IMP_TEST_FINAL_FOOTPRINT-}}" = yes ] && [ "${{2-}}" = "$HOME/.local/bin" ]; then
+  mkdir -- "$2"
+  ln -s -- /dev/null "$2/imp-feed-watch"
+fi
 """
 
 PROVISIONER = """#!{python}
@@ -664,7 +704,8 @@ class Site:
 
     def env(self, extra=None):
         shims = Path(self.root.parent) / "shims"
-        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "XDG_CONFIG_HOME")}
         env.update(
             HOME=str(self.home),
             USER=os.environ.get("USER", "imp-test"),
@@ -771,7 +812,7 @@ class Site:
     def guarded(self, command, *bundles):
         """Shipping installed process tree under the Landlock EXECUTE guard (developer Python stays outside)."""
         shims = self.root.parent / "shims"
-        allow = (*bundles, self.home, shims / "systemctl", shims / "cp", shims / "curl")
+        allow = (*bundles, self.home, *(shims / name for name in ("systemctl", "cp", "curl", "sync", "rmdir")))
         return [DEV_PYTHON, str(GUARD), *(a for d in allow for a in ("--allow", str(d))), "--", *map(str, command)]
 
     def drive(self, *args):
@@ -1522,6 +1563,14 @@ REPORT_KEYS = ["format", "version", "mode", "transaction", "exit", "mutation", "
                "hook_bom", "hook_legacy", "hook_multiple", "services", "relay_health", "linger"]
 
 
+def check_standard_recovery_report(path, result, rollback):
+    values, keys = read_report(path)
+    path.unlink()  # Keep the pre-existing fixture's filesystem assertions unchanged.
+    check(keys == REPORT_KEYS and values["mode"] == "standard" and values["transaction"] == "not_completed"
+          and values["mutation"] == "started" and values["exit"] == str(result.rc)
+          and values["rollback"] == rollback, f"standard recovery report: {values}", result)
+
+
 def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
     """--fresh-only admission, the common install lock, --report and verified rollback.
 
@@ -1550,14 +1599,14 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
                 return False
             return True
 
-    def command(s, args, *, report=None, startup=None, prefix=(), allow=(), outer=()):
-        argv = [str(bundle / "install.sh"), *args]
+    def command(s, args, *, report=None, startup=None, prefix=(), allow=(), outer=(), selected_bundle=bundle):
+        argv = [str(selected_bundle / "install.sh"), *args]
         if startup is not False:
             argv += ["--tf-startup", str(startup or s.home / ".tfrc")]
         if report:
             argv += ["--report", str(report)]
         argv = [*map(str, prefix), *argv]
-        return [*map(str, outer), *(s.guarded(argv, bundle, *allow) if guarded else argv)]
+        return [*map(str, outer), *(s.guarded(argv, selected_bundle, *allow) if guarded else argv)]
 
     def run(s, args=("--connection", "ssh", "--fresh-only"), *, extra=None, **kwargs):
         done = subprocess.run(command(s, args, **kwargs), env=s.env(extra), stdin=subprocess.DEVNULL,
@@ -1588,10 +1637,15 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
     # --- fresh success, then refusal of the now-existing installation
     s = site()
     report = s.home / ".reports/first"
-    result = run(s, report=report)
+    result = run(s, report=report, prefix=("bash", "-c", 'umask 002; exec "$@"', "_"))
     check_receipt(result, SERVICES_ACTIVE, SSH_SELECTED)
     check((s.home / ".tfrc").read_bytes() == b"/load ~/.config/imp/capture.tf\n" + original,
           "fresh-only did not insert the hook", result)
+    for path in (".local", ".local/state", ".local/share", ".local/bin", ".config", ".config/systemd/user",
+                 ".config/systemd/user/default.target.wants"):
+        check((s.home / path).stat().st_mode & 0o022 == 0, f"fresh-only umask 002 left {path} writable", result)
+    check((s.home / ".config/systemd/user/default.target.wants/imp-relay.service").is_symlink(),
+          "fresh-only did not enable the relay unit", result)
     values, keys = read_report(report)
     check(keys == REPORT_KEYS and values["mode"] == "fresh_only" and values["transaction"] == "completed"
           and values["exit"] == "0" and values["mutation"] == "started" and values["rollback"] == "not_needed"
@@ -1614,7 +1668,7 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
     def minimal_path(s, missing):
         directory = s.root / f"minimal-bin-{missing}"
         directory.mkdir()
-        for base in os.environ["PATH"].split(":"):
+        for base in s.env()["PATH"].split(os.pathsep):
             if not os.path.isdir(base):
                 continue
             for entry in os.scandir(base):
@@ -1634,23 +1688,65 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
         ("existing_installation", lambda s: s.set_gateway(enabled=True), None),
         ("existing_installation", lambda s: s.set_gateway(loaded=True), None),
         ("indeterminate", lambda s: None, {"IMP_TEST_SHOW_FAILS": "1"}),
+        ("indeterminate", lambda s: None, {"IMP_TEST_SHOW_RESPONSE": "empty"}),
+        ("indeterminate", lambda s: None, {"IMP_TEST_SHOW_RESPONSE": "malformed"}),
         ("needs_recovery", recovery_backup, None),
+        ("unsafe_paths", lambda s: None, {"IMP_TEST_MANAGER_CONFIG_ALT": "yes"}),
         ("unsafe_paths", provision_link, None),
         ("missing_prerequisites", lambda s: None, "setsid"),
+        ("missing_prerequisites", lambda s: None, "rmdir"),
     ):
         s = site()
         prepare(s)
         allow = ()
-        if extra == "setsid":
-            minimal = minimal_path(s, "setsid")
-            extra, allow = {"PATH": f"{work / 'shims'}:{minimal}"}, (minimal,)
+        if isinstance(extra, str):
+            minimal = minimal_path(s, extra)
+            extra, allow = {"PATH": str(minimal)}, (minimal,)
         before = tree(s)
         result = run(s, extra=extra, report=s.home / ".reports/r", allow=allow)
         refused(s, result, before, verdict)
         check(f"fresh-only installation refused: {verdict}" in result.out, f"wrong verdict for {verdict}", result)
+        check("Fresh installation for the current user" not in result.out, f"{verdict}: printed an absent verdict",
+              result)
         check(read_report(s.home / ".reports/r")[0]["mutation"] == "none", f"{verdict}: report claims mutation",
               result)
         check(not gateway_verbs(s), f"{verdict}: touched the gateway unit", result)
+
+    # An empty target can fool a footprint-only check. Retain the target, its
+    # permissions and its unrelated contents on refusal, not just the link.
+    for path in (".config", ".config/systemd", ".config/systemd/user", ".config/systemd/user/default.target.wants",
+                 ".local/share", ".local/bin"):
+        for unsafe in ("linked", "group-writable", "inaccessible"):
+            s = site()
+            destination = s.home / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            target = s.home / "destination" if unsafe == "linked" else destination
+            target.mkdir()
+            (target / "unrelated").write_bytes(b"leave this alone\n")
+            mode = {"linked": 0o700, "group-writable": 0o775, "inaccessible": 0o000}[unsafe]
+            if unsafe == "linked":
+                destination.symlink_to(target, target_is_directory=True)
+            target.chmod(mode)
+            try:
+                before = tree(s)
+                result = run(s, report=s.home / ".reports/r")
+                refused(s, result, before, f"{unsafe} installation destination {path}")
+                check("fresh-only installation refused: unsafe_paths" in result.out
+                      and read_report(s.home / ".reports/r")[0]["mutation"] == "none"
+                      and target.stat().st_mode & 0o777 == mode,
+                      f"{unsafe} installation destination {path} was not safely refused", result)
+            finally:
+                target.chmod(0o700)
+            check(list(p.name for p in target.iterdir()) == ["unrelated"]
+                  and (target / "unrelated").read_bytes() == b"leave this alone\n",
+                  f"{unsafe} installation destination {path} target changed", result)
+
+    s = site()
+    (s.home / "real-local").mkdir(mode=0o700)
+    (s.home / ".local").symlink_to(s.home / "real-local", target_is_directory=True)
+    result = run(s, ("--connection", "none", "--no-start"))
+    check_receipt(result, NO_START)
+    check((s.home / "real-local/share/imp/current").is_symlink(), "standard linked .local stopped working", result)
 
     # --- unsafe lock paths: refused with 76, lock file never followed or created elsewhere
     for label in ("state-link", "lock-link", "group-writable"):
@@ -1671,6 +1767,14 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
         check("unsafe Imp install lock path" in result.out and not (s.home / "lock-target").exists()
               and not any((s.home / "real-state").iterdir() if (s.home / "real-state").exists() else ()),
               f"unsafe lock {label} was followed", result)
+
+    s = site()
+    (s.home / ".local").mkdir()
+    (s.home / ".local").chmod(0o775)
+    before = tree(s)
+    for args in (("--connection", "ssh", "--fresh-only"), ("--connection", "none", "--no-start")):
+        refused(s, run(s, args), before, f"group-writable lock ancestor ({args[1]})", rc=76)
+        check(not lock(s).exists(), "unsafe lock ancestor gained a lock file")
 
     # --- startup files reached through links are refused, never edited
     s = site()
@@ -1700,6 +1804,21 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
         refused(s, result, before, f"report path {label}", rc=1)
         check("--report must be" in result.out, f"report path {label} reason missing", result)
 
+    # Invalid version text is never included in the line-oriented report.
+    s = site()
+    invalid_bundle = s.root / "invalid-version"
+    invalid_bundle.mkdir()
+    for path in ("install.sh", "host-readiness.sh", "SHA256SUMS", "capture.tf", "bin"):
+        (invalid_bundle / path).symlink_to(bundle.resolve() / path)
+    (invalid_bundle / "VERSION").write_text("not-a-version\n")
+    report = s.home / ".reports/r"
+    result = run(s, report=report, selected_bundle=invalid_bundle, allow=(bundle,))
+    values, keys = read_report(report)
+    check(result.rc == 1 and keys == REPORT_KEYS and values["version"] == "unknown"
+          and values["exit"] == "1" and values["transaction"] == "not_completed"
+          and values["mutation"] == "none" and values["rollback"] == "not_needed",
+          f"invalid bundle version report: {values}", result)
+
     # --- the common lock: independent holders, inherited descriptions and lifetime
     s = site()
     lock(s).parent.mkdir(parents=True)
@@ -1711,7 +1830,9 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
             refused(s, result, before, f"independent holder ({args[1]})", rc=75)
             check(LOCK_BUSY in result.out, "busy reason missing", result)
             values, _ = read_report(s.home / ".reports/busy")
-            check(values["exit"] == "75" and values["mutation"] == "none", f"busy report wrong: {values}", result)
+            check(values["exit"] == "75" and values["mutation"] == "none" and values["version"] == "unknown"
+                  and values["transaction"] == "not_completed" and values["rollback"] == "not_needed",
+                  f"early refusal report wrong: {values}", result)
             (s.home / ".reports/busy").unlink()
         # An inherited fd 8 open on the lock file is a different open file description: still refused.
         opener = ("bash", "-c", 'exec 8<>"$0" && exec "$@"', lock(s))
@@ -1780,21 +1901,45 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
           "verified rollback left units enabled or active", result)
     check(lock_free(s), "lock held after rollback", result)
 
-    s, _, pre, values, result = failed_install({"IMP_TEST_FAIL_DISABLE": "yes"}, "unconfirmed services")
-    check(values["rollback"] == "services_unconfirmed" and (s.home / ".tfrc").read_bytes() == pre
-          and list((s.home / ".local/share/imp").glob(".install-backup.*")),
-          f"unconfirmed services did not retain evidence: {values}", result)
+    def evidence(s):
+        recovery, = s.home.glob(".imp-install-rollback.*")
+        backup, = s.home.glob(".tfrc.imp-backup.*")
+        return recovery, backup
 
-    s, _, _, values, result = failed_install({"IMP_TEST_STATE_FILE": "yes"}, "undeletable created directory")
-    check(values["rollback"] == "incomplete" and (s.home / ".local/state/imp/relay.state").exists()
-          and "rollback could not be verified" in result.out,
-          f"leftover service state was reported as complete: {values}", result)
+    for failure in ({"IMP_TEST_FAIL_DISABLE": "yes"}, {"IMP_TEST_ROLLBACK_SHOW_RESPONSE": "malformed"}):
+        s, _, pre, values, result = failed_install(failure, "unconfirmed services")
+        recovery, backup = evidence(s)
+        check(values["rollback"] == "services_unconfirmed" and (s.home / ".tfrc").read_bytes() == pre
+              and backup.read_bytes() == pre and any((s.home / ".local/share/imp/releases").glob("*/VERSION"))
+              and (recovery / "files").is_dir(),
+              f"unconfirmed services did not retain evidence: {values}", result)
+
+    for failure, leftover in (("IMP_TEST_STATE_FILE", ".local/state/imp/relay.state"),
+                              ("IMP_TEST_FINAL_FOOTPRINT", ".local/bin/imp-feed-watch")):
+        s, _, pre, values, result = failed_install({failure: "yes"}, failure)
+        recovery, backup = evidence(s)
+        check(values["rollback"] == "incomplete" and values["startup"] == "restored"
+              and (s.home / leftover).exists() and (s.home / ".tfrc").read_bytes() == pre
+              and backup.read_bytes() == pre and (recovery / "release/VERSION").is_file()
+              and (recovery / "files").is_dir() and "rollback could not be verified" in result.out,
+              f"late rollback failure lost recovery evidence: {values}", result)
+        retry = run(s)
+        check(retry.rc == 3 and "needs_recovery" in retry.out, "retry ignored retained rollback evidence", retry)
 
     s, _, pre, values, result = failed_install({"IMP_TEST_TAMPER_BACKUP": "yes"}, "unverifiable startup")
-    backups = list(s.home.glob(".tfrc.imp-backup.*"))
-    check(values["rollback"] == "incomplete" and values["startup"] == "unknown" and len(backups) == 1
-          and backups[0].read_bytes() == pre + b"tampered\n" and list((s.home / ".local/share/imp").glob(".install-backup.*")),
+    recovery, backup = evidence(s)
+    check(values["rollback"] == "incomplete" and values["startup"] == "unknown"
+          and backup.read_bytes() == pre + b"tampered\n" and (recovery / "files").is_dir(),
           f"unverified startup restoration discarded evidence: {values}", result)
+
+    s = site()
+    report = s.home / ".reports/r"
+    result = run(s, ("--connection", "none"), report=report,
+                 extra={"IMP_TEST_FAIL_RESTART": "imp-feed.service"})
+    check(result.rc == 1 and (s.home / ".local/share/imp").is_dir()
+          and not (s.home / ".local/share/imp/current").exists(),
+          "standard failed install did not preserve its existing directory-retention behavior", result)
+    check_standard_recovery_report(report, result, "retained")
 
     # --- report publication failures never undo or misdescribe the installation
     s = site()
@@ -1812,6 +1957,28 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
     (s.home / ".reports").chmod(0o700)
     check(result.rc not in (0, 4) and "the installation report could not be written" in result.out,
           "report-write failure changed a failed installation's status", result)
+
+    for phase in ("file", "directory"):
+        for fail_install in (False, True):
+            s = site()
+            report = s.home / ".reports/r"
+            extra = {"IMP_TEST_SYNC_FAILURE": phase}
+            if fail_install:
+                extra["IMP_TEST_FAIL_RESTART"] = "imp-feed.service"
+            result = run(s, report=report, extra=extra)
+            expected_rc = 1 if fail_install else 4
+            check(result.rc == expected_rc and (s.home / ".local/share/imp/current").is_symlink() == (not fail_install),
+                  f"{phase} flush changed install state or exit status", result)
+            if phase == "file":
+                check(not list(report.parent.iterdir()) and "report could not be written" in result.out,
+                      "file flush failure published a report", result)
+            else:
+                values, keys = read_report(report)
+                check(keys == REPORT_KEYS and values["exit"] == ("1" if fail_install else "0")
+                      and values["transaction"] == ("not_completed" if fail_install else "completed")
+                      and "published, but its directory could not be flushed" in result.out
+                      and list(report.parent.iterdir()) == [report],
+                      f"directory flush failure lost or misdescribed visible report: {values}", result)
 
     # A directory appearing at the report path mid-run cannot redirect publication into it.
     s = site()
@@ -1854,8 +2021,8 @@ def fresh_only_cases(work, bundle, *, guarded=True, strace=None):
         paths = [m[1] for line in execs if (m := re.search(r'execve(?:at)?\((?:\d+, )?"([^"]*)"', line))]
         check(any(p.endswith("/install.sh") for p in paths) and any(p.endswith("/bin/imp-server") for p in paths)
               and any(p.endswith("/systemctl") for p in paths), "exec trace did not observe the installer tree", result)
-        offenders = [p for p in paths if os.path.basename(p) in PRIVILEGED]
-        offenders += [line for line in execs if "direct-edge" in line]
+        offenders = [p for p in paths if os.path.basename(p) in (*PRIVILEGED, "imp-direct-edge")]
+        offenders += [line for line in execs if '"direct-edge"' in line]
         check(not offenders and not log.exists(),
               f"fresh-only executed a privileged or edge helper: {offenders[:3]}", result)
         print(f"fresh-only exec trace: {len(paths)} execve calls, none privileged or direct-edge")
@@ -1869,6 +2036,8 @@ def installer_shims(work):
         ("systemctl", SYSTEMCTL),
         ("cp", CP_SHIM),
         ("curl", CURL),
+        ("sync", SYNC_SHIM),
+        ("rmdir", RMDIR_SHIM),
         *((n, PYTHON_GUARD) for n in ("python", "python3", "python3.12", "pip", "pip3")),
     ):
         (shims / name).write_text(text)
@@ -2719,7 +2888,9 @@ def run_all(work, shipping, next_shipping):
         site.set_edge(calls=[], transaction_calls=[])
         snap, tree, edge_tree = site.snapshot(), home_tree(site.home), home_tree(site.edge_root)
         unit, sudo_before = site.unit_state(), site.edge()["sudo_calls"]
-        result = direct()
+        report = site.home / "recovery-report"
+        result = direct(args=["--connection", "direct", "--hostname", HOST, "--report", str(report)])
+        check_standard_recovery_report(report, result, "incomplete")
         transaction = installer_transaction(site, ["enable", "rollback"], result)
         check(
             result.rc != 0 and site.snapshot() == snap and home_tree(site.home) == tree
@@ -3197,11 +3368,12 @@ def run_all(work, shipping, next_shipping):
         site.drive("commit", str(uid))
         result = site.install(
             bundle,
-            ["--connection", "ssh"],
+            ["--connection", "ssh", "--report", str(site.home / "recovery-report")],
             extra={"IMP_TEST_SIGNAL_PHASE": "commit", "IMP_TEST_SIGNAL": signame},
         )
         check(result.rc == status and not claims_completion(result),
               f"{signame}: SSH commit-return lost signal status or claimed success", result)
+        check_standard_recovery_report(site.home / "recovery-report", result, "retained")
         check(
             site.gateway_state() == (False, False) and site.unit_state() == (False, False),
             f"{signame}: committed SSH transition restored only the Direct gateway",
@@ -3529,7 +3701,9 @@ def run_all(work, shipping, next_shipping):
     )
     site.reset()
     site.set_edge(commit_fail=True)
-    result = direct()
+    report = site.home / "recovery-report"
+    result = direct(args=["--connection", "direct", "--hostname", HOST, "--report", str(report)])
+    check_standard_recovery_report(report, result, "retained")
     check(
         result.rc != 0 and not claims_completion(result),
         "commit failure claimed success",
@@ -3549,7 +3723,10 @@ def run_all(work, shipping, next_shipping):
         edge_tree = retained_legacy(2)
         if boundary == "rollback":
             site.set_edge(commit_fail=True)
-        result = direct(behind_nat=True, extra={"IMP_TEST_REPLACE_TRANSACTION": boundary})
+        report = site.home / "recovery-report"
+        result = direct(args=["--connection", "direct", "--hostname", HOST, "--behind-nat", "--report", str(report)],
+                        extra={"IMP_TEST_REPLACE_TRANSACTION": boundary})
+        check_standard_recovery_report(report, result, "incomplete")
         transaction = installer_transaction(site, ["enable", "commit", "rollback"], result)
         state = site.edge()
         expected_tree = dict(edge_tree)

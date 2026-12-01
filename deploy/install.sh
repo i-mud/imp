@@ -101,17 +101,11 @@ while (($#)); do
   esac
 done
 
+command -v dirname >/dev/null 2>&1 || die "dirname is required"
 BUNDLE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 [[ -f "$BUNDLE_DIR/host-readiness.sh" ]] || die "bundle is missing host-readiness.sh"
 # shellcheck source=host-readiness.sh
 . "$BUNDLE_DIR/host-readiness.sh"
-
-if ((FRESH_ONLY)); then
-  [[ "$CONNECTION" == ssh ]] || die "--fresh-only requires --connection ssh"
-  ((TF_STARTUP_EXPLICIT)) || die "--fresh-only requires --tf-startup FILE"
-  [[ -z "$PUBLIC_HOSTNAME" ]] && ((!BEHIND_NAT && START_SERVICES)) ||
-    die "--fresh-only cannot be combined with --hostname, --behind-nat or --no-start"
-fi
 
 # One machine-readable result per run, published once by hard link. It records
 # what happened; it never changes the installation, and its own failure turns a
@@ -154,9 +148,9 @@ write_report() {
      sync -- "$tmp" &&
      ln -T -- "$tmp" "$REPORT"; then
     rm -f -- "$tmp"
-    sync -- "${REPORT%/*}" ||
-      printf 'warning: could not flush the directory holding the installation report\n' >&2
-    return 0
+    if sync -- "${REPORT%/*}"; then return 0; fi
+    printf 'error: the installation report was published, but its directory could not be flushed: %s\n' "$REPORT" >&2
+    return 1
   fi
   [[ -z "$tmp" ]] || rm -f -- "$tmp"
   if ((status == 0)); then
@@ -174,6 +168,16 @@ if [[ -n "$REPORT" ]]; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+fi
+
+if ((FRESH_ONLY)); then
+  [[ "$CONNECTION" == ssh ]] || die "--fresh-only requires --connection ssh"
+  ((TF_STARTUP_EXPLICIT)) || die "--fresh-only requires --tf-startup FILE"
+  [[ -z "$PUBLIC_HOSTNAME" ]] && ((!BEHIND_NAT && START_SERVICES)) ||
+    die "--fresh-only cannot be combined with --hostname, --behind-nat or --no-start"
+fi
+if ! imp__missing_tools "id uname stat ls readlink mkdir tr"; then
+  die "required installation commands missing:$imp__missing"
 fi
 
 [[ "$(id -u)" -ne 0 ]] || die "run this as the user who runs TinyFugue, not root or sudo"
@@ -199,27 +203,18 @@ unsafe_lock() {
   printf 'error: unsafe Imp install lock path: %s\n' "$INSTALL_LOCK" >&2
   exit 76
 }
-install_lock_ok() {
-  if ((FRESH_ONLY)); then
-    imp_path_ok lock "$INSTALL_LOCK"
-    return
-  fi
-  # Standard installs keep tolerating linked home directories; the lock file itself is strict.
-  [[ ! -L "$INSTALL_LOCK" ]] && imp_owner_mode_ok "${INSTALL_LOCK%/*}/." &&
-    { [[ ! -e "$INSTALL_LOCK" ]] || { [[ -f "$INSTALL_LOCK" ]] && imp_owner_mode_ok "$INSTALL_LOCK"; }; }
-}
-if ((FRESH_ONLY)) && ! imp_path_ok lock "$INSTALL_LOCK"; then
-  unsafe_lock
-fi
-mkdir -p -m 700 -- "${INSTALL_LOCK%/*}" 2>/dev/null || unsafe_lock
-install_lock_ok || unsafe_lock
+lock_kind=lock-standard
+if ((FRESH_ONLY)); then lock_kind=lock; fi
+imp_path_ok "$lock_kind" "$INSTALL_LOCK" || unsafe_lock
+(umask 077; mkdir -p -m 700 -- "${INSTALL_LOCK%/*}") 2>/dev/null || unsafe_lock
+imp_path_ok "$lock_kind" "$INSTALL_LOCK" || unsafe_lock
 if [[ ! -e /proc/self/fd/8 || ! /proc/self/fd/8 -ef "$INSTALL_LOCK" ]]; then
   lock_umask="$(umask)"
   umask 077
   { exec 8<>"$INSTALL_LOCK"; } 2>/dev/null || unsafe_lock
   umask "$lock_umask"
 fi
-[[ /proc/self/fd/8 -ef "$INSTALL_LOCK" ]] && install_lock_ok || unsafe_lock
+[[ /proc/self/fd/8 -ef "$INSTALL_LOCK" ]] && imp_path_ok "$lock_kind" "$INSTALL_LOCK" || unsafe_lock
 flock -n 8 || {
   printf 'error: another Imp installation is in progress for this user; wait for it to finish, then retry\n' >&2
   exit 75
@@ -232,10 +227,10 @@ VERSION_FILE="$BUNDLE_DIR/VERSION"
 [[ -f "$BUNDLE_DIR/capture.tf" ]] || die "bundle is missing capture.tf"
 [[ -f "$BUNDLE_DIR/bin/imp-server" ]] || die "bundle is missing bin/imp-server"
 
-VERSION="$(tr -d '\r\n' < "$VERSION_FILE")"
-
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.-]+)?$ ]] ||
-  die "invalid bundle version: $VERSION"
+bundle_version="$(tr -d '\r\n' < "$VERSION_FILE")"
+[[ "$bundle_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.-]+)?$ ]] ||
+  die "invalid bundle version: $bundle_version"
+VERSION="$bundle_version"
 
 printf 'Imp server %s: verifying the release bundle...\n' "$VERSION"
 (
@@ -268,20 +263,21 @@ DIRECT_WSS_LINK="$BIN_DIR/imp-direct-wss"
 # Missing one expected file is not evidence of a fresh installation.
 EXISTING_INSTALL=0
 SERVICE_STATE_UNKNOWN=0
-imp_footprint
-case "$IMP_FOOTPRINT" in
-  present) EXISTING_INSTALL=1 ;;
-  # Standard --no-start without systemd keeps its historical fresh classification;
-  # --fresh-only refuses unknown through its locked verdict.
-  unknown) if command -v systemctl >/dev/null 2>&1; then SERVICE_STATE_UNKNOWN=1; fi ;;
-esac
+if ((!FRESH_ONLY)); then
+  imp_footprint standard
+  case "$IMP_FOOTPRINT" in
+    present) EXISTING_INSTALL=1 ;;
+    # Standard --no-start without systemd keeps its historical classification.
+    unknown) if command -v systemctl >/dev/null 2>&1; then SERVICE_STATE_UNKNOWN=1; fi ;;
+  esac
 
-if ((EXISTING_INSTALL)); then
-  printf '\nExisting installation found. For a routine upgrade, keep your current desktop connection; no new pairing is needed.\n'
-elif ((SERVICE_STATE_UNKNOWN)); then
-  printf '\nCould not determine whether Imp services already exist.\n'
-else
-  printf '\nFresh installation for the current user. Run this from the account that runs TinyFugue.\n'
+  if ((EXISTING_INSTALL)); then
+    printf '\nExisting installation found. For a routine upgrade, keep your current desktop connection; no new pairing is needed.\n'
+  elif ((SERVICE_STATE_UNKNOWN)); then
+    printf '\nCould not determine whether Imp services already exist.\n'
+  else
+    printf '\nFresh installation for the current user. Run this from the account that runs TinyFugue.\n'
+  fi
 fi
 
 if [[ -z "$CONNECTION" ]] && ((!EXISTING_INSTALL)); then
@@ -343,8 +339,10 @@ if ((FRESH_ONLY)); then
   fresh_verdict="$(imp_fresh_verdict_locked 8)"
   if [[ "$fresh_verdict" != eligible ]]; then
     printf 'error: fresh-only installation refused: %s\n' "$fresh_verdict" >&2
+    if [[ "$fresh_verdict" == lock_not_held ]]; then exit 75; fi
     exit 3
   fi
+  printf '\nFresh installation for the current user. Run this from the account that runs TinyFugue.\n'
 elif [[ -L "$TF_STARTUP" ]]; then
   printf '\nTinyFugue startup file is a link; Imp will edit: %q\n' "$(readlink -f -- "$TF_STARTUP")"
 fi
@@ -465,29 +463,41 @@ done
 # Fresh-only rollback evidence: which directories this run creates (deepest first,
 # so rollback can remove them in order) and the startup file's exact content.
 FRESH_CREATED=()
+FRESH_EVIDENCE=""
+FRESH_WANTS_EXISTED=0
 STARTUP_PRE_SHA=""
+NEXT_LINK=""
+STANDARD_RETAINED=0
+EDGE_RESTORATION_UNCERTAIN=0
 if ((FRESH_ONLY)); then
-  for dir in "$RELEASES_DIR" "$DATA_DIR" "$HOME/.local/share" "$SYSTEMD_DIR" "$HOME/.config/systemd" \
+  if [[ -d "$SYSTEMD_DIR/default.target.wants" ]]; then FRESH_WANTS_EXISTED=1; fi
+  for dir in "$RELEASES_DIR" "$DATA_DIR" "$HOME/.local/share" \
+    "$SYSTEMD_DIR/default.target.wants" "$SYSTEMD_DIR" "$HOME/.config/systemd" \
     "$CONFIG_DIR" "$HOME/.config" "$STATE_DIR" "$BIN_DIR"; do
     if [[ ! -e "$dir" && ! -L "$dir" ]]; then FRESH_CREATED+=("$dir"); fi
   done
-  read -r STARTUP_PRE_SHA _ < <(sha256sum -- "$TF_STARTUP") ||
+  STARTUP_PRE_SHA="$(sha256sum < "$TF_STARTUP")" ||
     die "could not record the TinyFugue startup file before installation"
+elif [[ -n "$REPORT" ]]; then
+  for dir in "$RELEASES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BIN_DIR" "$SYSTEMD_DIR"; do
+    if [[ ! -d "$dir" ]]; then STANDARD_RETAINED=1; fi
+  done
+  for dir in "$CONFIG_DIR" "$STATE_DIR"; do
+    if [[ -d "$dir" && "$(stat -Lc '%a' -- "$dir")" != 700 ]]; then STANDARD_RETAINED=1; fi
+  done
 fi
 
-MUTATION=started
-mkdir -p \
-  "$RELEASES_DIR" \
-  "$CONFIG_DIR" \
-  "$STATE_DIR" \
-  "$BIN_DIR" \
-  "$SYSTEMD_DIR"
-
-chmod 700 "$CONFIG_DIR" "$STATE_DIR"
+install_directories() {
+  MUTATION=started
+  mkdir -p "$RELEASES_DIR" "$CONFIG_DIR" "$STATE_DIR" "$BIN_DIR" "$SYSTEMD_DIR"
+  chmod 700 "$CONFIG_DIR" "$STATE_DIR"
+}
+if ((!FRESH_ONLY)); then install_directories; fi
 
 FILES_BACKUP_DIR="$DATA_DIR/.install-backup.$$"
 OLD_CURRENT=""
 RELEASE_PLACED=0
+RELEASE_CREATING=0
 CURRENT_SWITCHED=0
 FILES_BACKUP_READY=0
 TF_STARTUP_CHANGED=0
@@ -501,6 +511,7 @@ FEED_WAS_ENABLED=0
 GATEWAY_WAS_ENABLED=0
 GATEWAY_CONNECTION_CHANGED=0
 SSH_CONNECTION_COMMITTED=0
+FRESH_SERVICES_TOUCHED=0
 commit_status=0
 EDGE_PENDING=0
 EDGE_TRANSACTION_OPTIONS=()
@@ -552,7 +563,7 @@ if [[ -L "$CURRENT_LINK" ]]; then
 fi
 
 # --no-start still needs the incoming gateway state to select retained Direct migration.
-if command -v systemctl >/dev/null 2>&1; then
+if ((!FRESH_ONLY)) && command -v systemctl >/dev/null 2>&1; then
   if systemctl --user is-active --quiet imp-relay.service; then
     RELAY_WAS_ACTIVE=1
   fi
@@ -580,20 +591,35 @@ fi
 
 # Fresh-only: the startup file must hold exactly its pre-install bytes.
 startup_matches_pre() {
-  local actual=""
-  read -r actual _ < <(sha256sum -- "$TF_STARTUP" 2>/dev/null) && [[ "$actual" == "$STARTUP_PRE_SHA" ]]
+  local actual
+  imp_path_ok startup "$TF_STARTUP" &&
+    actual="$(sha256sum < "$TF_STARTUP" 2>/dev/null)" && [[ "$actual" == "$STARTUP_PRE_SHA" ]]
 }
 
 # Fresh-only: every unit must be gone from the user manager after the unit files were removed.
 fresh_units_absent() {
-  local unit loaded
-  systemctl --user daemon-reload || return 1
+  local unit
+  systemctl --user daemon-reload && systemctl --user show-environment >/dev/null || return 1
   for unit in imp-relay.service imp-feed.service imp-gateway.service; do
-    ! systemctl --user is-active --quiet "$unit" 2>/dev/null || return 1
-    ! systemctl --user is-enabled --quiet "$unit" 2>/dev/null || return 1
-    loaded="$(systemctl --user show "$unit" --property=LoadState --value 2>/dev/null)" || return 1
-    [[ "$loaded" == not-found ]] || return 1
+    [[ "$(imp_fresh_unit_state "$unit")" == absent ]] || return 1
   done
+}
+
+verify_fresh_rollback() {
+  local dir
+  # The release and both backups must survive a failed final proof.
+  if ((RELEASE_PLACED)) && [[ -e "$RELEASE_DIR" || -L "$RELEASE_DIR" ]]; then
+    mv -T -- "$RELEASE_DIR" "$FRESH_EVIDENCE/release" || return 1
+  fi
+  if ((FRESH_WANTS_EXISTED)) && [[ ! -d "$SYSTEMD_DIR/default.target.wants" ]]; then return 1; fi
+  for dir in "${FRESH_CREATED[@]}"; do
+    if [[ -e "$dir" || -L "$dir" ]]; then rmdir -- "$dir" || return 1; fi
+  done
+  imp_footprint
+  [[ "$IMP_FOOTPRINT" == absent ]] || return 1
+
+  if [[ -n "$TF_STARTUP_BACKUP" ]]; then rm -f -- "$TF_STARTUP_BACKUP" || return 1; fi
+  if [[ -n "$FRESH_EVIDENCE" ]]; then rm -rf -- "$FRESH_EVIDENCE" || return 1; fi
 }
 
 # Publish the report (if requested) exactly once, then exit. A report failure after a
@@ -612,13 +638,17 @@ cleanup() {
   if ((commit_status != 0)); then status=$commit_status; fi
   trap - EXIT
   trap '' INT TERM HUP PIPE
+  if ((FRESH_ONLY)) && [[ "$MUTATION" == none ]]; then finish "$status"; fi
   restoration_failed=0
   service_restoration_failed=0
+  edge_restoration_failed=0
 
   if ((status != 0)); then
     if ((EDGE_PENDING)); then
-      "$BUNDLE_DIR/bin/imp-server" direct-edge rollback "$TARGET_UID" "${EDGE_TRANSACTION_OPTIONS[@]}" ||
+      if ! "$BUNDLE_DIR/bin/imp-server" direct-edge rollback "$TARGET_UID" "${EDGE_TRANSACTION_OPTIONS[@]}"; then
+        edge_restoration_failed=1
         printf 'error: public-edge restoration failed; inspect imp-caddy.service before retrying\n' >&2 || true
+      fi
     fi
     # The child may have handed off its token before a pending parent signal runs.
     # Presence also retains malformed/incomplete state for recovery; never inspect its contents here.
@@ -626,9 +656,20 @@ cleanup() {
        [[ -e "$CONFIG_DIR/gateway.env" || -L "$CONFIG_DIR/gateway.env" ]]; then
       printf 'error: Direct provisioning may have handed off a credential; local installation retained, public-edge recovery required\n' >&2 || true
       printf 'Inspect imp-direct-wss status and the public edge before retrying; do not rotate implicitly.\n' >&2 || true
-      rm -rf -- "$FILES_BACKUP_DIR" ||
+      ROLLBACK=retained
+      if ((edge_restoration_failed)); then ROLLBACK=incomplete; fi
+      if ! rm -rf -- "$FILES_BACKUP_DIR"; then
+        ROLLBACK=incomplete
         printf 'warning: could not remove installer backups at %s\n' "$FILES_BACKUP_DIR" >&2 || true
+      fi
       finish "$status"
+    fi
+    if ((FRESH_SERVICES_TOUCHED)); then
+      for unit in imp-relay.service imp-feed.service; do
+        systemctl --user disable "$unit" || service_restoration_failed=1
+        systemctl --user stop "$unit" || service_restoration_failed=1
+      done
+      systemctl --user reset-failed imp-relay.service imp-feed.service || true
     fi
     if ((CURRENT_SWITCHED)); then
       if [[ -n "$OLD_CURRENT" ]]; then
@@ -641,8 +682,18 @@ cleanup() {
       fi
     fi
 
-    if ((RELEASE_PLACED && !restoration_failed)); then
+    if ((RELEASE_PLACED && !FRESH_ONLY && !restoration_failed)); then
       rm -rf -- "$RELEASE_DIR" || restoration_failed=1
+    fi
+
+    if ((FRESH_ONLY)); then
+      if [[ -n "$NEXT_LINK" ]]; then rm -f -- "$NEXT_LINK" || restoration_failed=1; fi
+    elif { ((RELEASE_CREATING && !RELEASE_PLACED)) && [[ -e "$RELEASE_DIR" ]]; } ||
+         { [[ -n "$NEXT_LINK" ]] &&
+           { [[ -L "$NEXT_LINK" ]] ||
+             [[ "$OLD_CURRENT" != "$RELEASE_DIR" && -L "$CURRENT_LINK" &&
+                "$(readlink -- "$CURRENT_LINK")" == "$RELEASE_DIR" ]]; }; }; then
+      restoration_failed=1
     fi
 
     if ((FILES_BACKUP_READY)); then
@@ -658,10 +709,10 @@ cleanup() {
     if ((TF_STARTUP_CHANGED)); then
       STARTUP_STATE=unknown
       if [[ -n "$TF_STARTUP_BACKUP" && -f "$TF_STARTUP_BACKUP" ]] &&
+         { ((!FRESH_ONLY)) || imp_path_ok startup "$TF_STARTUP"; } &&
          cp -p -- "$TF_STARTUP_BACKUP" "$TF_STARTUP"; then
-        # Fresh-only keeps the backup as evidence until the restored bytes are verified.
-        if ((FRESH_ONLY)) && ! startup_matches_pre; then
-          restoration_failed=1
+        if ((FRESH_ONLY)); then
+          if startup_matches_pre; then STARTUP_STATE=restored; else restoration_failed=1; fi
         elif rm -f -- "$TF_STARTUP_BACKUP"; then
           STARTUP_STATE=restored
         else
@@ -673,9 +724,11 @@ cleanup() {
     elif ((FRESH_ONLY)) && ! startup_matches_pre; then
       STARTUP_STATE=unknown
       restoration_failed=1
+    elif ((!FRESH_ONLY)) && [[ -n "$TF_STARTUP_BACKUP" && -e "$TF_STARTUP_BACKUP" ]]; then
+      restoration_failed=1
     fi
 
-    if ((CURRENT_SWITCHED && START_SERVICES)); then
+    if ((!FRESH_ONLY && CURRENT_SWITCHED && START_SERVICES)); then
       printf 'Restoring previous Imp installation after failed activation...\n' >&2 || true
 
       systemctl --user daemon-reload || service_restoration_failed=1
@@ -723,16 +776,23 @@ cleanup() {
         systemctl --user restart imp-gateway.service || service_restoration_failed=1
       fi
     fi
-    if ((FRESH_ONLY && !restoration_failed && !service_restoration_failed)) && ! fresh_units_absent; then
-      service_restoration_failed=1
+    if ((FRESH_ONLY && !restoration_failed && !service_restoration_failed)); then
+      if ! fresh_units_absent; then
+        service_restoration_failed=1
+      elif ! verify_fresh_rollback; then
+        restoration_failed=1
+      fi
     fi
+  elif ((FRESH_ONLY)) && [[ -n "$FRESH_EVIDENCE" ]]; then
+    rm -rf -- "$FRESH_EVIDENCE" ||
+      printf 'warning: could not remove installer backups at %s\n' "$FRESH_EVIDENCE" >&2 || true
   fi
 
   if ((restoration_failed)); then
     printf 'error: filesystem restoration incomplete; rollback backups retained at %s\n' "$FILES_BACKUP_DIR" >&2 || true
   elif ((service_restoration_failed)); then
     printf 'error: could not confirm previous user-service state; check the units before retrying. Rollback backups retained at %s\n' "$FILES_BACKUP_DIR" >&2 || true
-  elif [[ -d "$FILES_BACKUP_DIR" ]]; then
+  elif ((!FRESH_ONLY)) && [[ -d "$FILES_BACKUP_DIR" ]]; then
     rm -rf -- "$FILES_BACKUP_DIR" || {
       restoration_failed=1
       printf 'warning: could not remove installer backups at %s\n' "$FILES_BACKUP_DIR" >&2 || true
@@ -740,25 +800,19 @@ cleanup() {
   fi
 
   if ((status != 0)); then
-    if ((service_restoration_failed && !restoration_failed)); then
-      ROLLBACK=services_unconfirmed
-    elif ((restoration_failed || service_restoration_failed)); then
+    if ((restoration_failed || edge_restoration_failed)); then
       ROLLBACK=incomplete
-    elif ((FRESH_ONLY)); then
-      # Remove only the directories this run created, then require no footprint at all.
-      ROLLBACK=complete
-      for dir in "${FRESH_CREATED[@]}"; do
-        rmdir -- "$dir" 2>/dev/null || { ROLLBACK=incomplete; break; }
-      done
-      if [[ "$ROLLBACK" == complete ]]; then
-        imp_footprint
-        [[ "$IMP_FOOTPRINT" == absent ]] || ROLLBACK=incomplete
-      fi
-      if [[ "$ROLLBACK" != complete ]]; then
-        printf 'error: fresh installation rollback could not be verified; remaining Imp files were left for review\n' >&2 || true
-      fi
+    elif ((service_restoration_failed)); then
+      ROLLBACK=services_unconfirmed
+    elif ((STANDARD_RETAINED || SSH_CONNECTION_COMMITTED)); then
+      ROLLBACK=retained
+    elif ((EDGE_RESTORATION_UNCERTAIN)); then
+      ROLLBACK=incomplete
     else
       ROLLBACK=complete
+    fi
+    if ((FRESH_ONLY)) && [[ "$ROLLBACK" != complete && -n "$FRESH_EVIDENCE" ]]; then
+      printf 'error: fresh installation rollback could not be verified; evidence retained at %s\n' "$FRESH_EVIDENCE" >&2 || true
     fi
   fi
 
@@ -769,6 +823,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+if ((FRESH_ONLY)); then
+  MUTATION=started
+  FRESH_EVIDENCE="$(mktemp -d -- "$HOME/.imp-install-rollback.XXXXXXXX")"
+  FILES_BACKUP_DIR="$FRESH_EVIDENCE/files"
+  umask 077
+  install_directories
+  mkdir -p -- "$SYSTEMD_DIR/default.target.wants"
+fi
+
 if [[ -e "$RELEASE_DIR" ]]; then
   [[ -d "$RELEASE_DIR" ]] ||
     die "Imp release path exists but is not a directory: $RELEASE_DIR"
@@ -778,6 +841,8 @@ if [[ -e "$RELEASE_DIR" ]]; then
 else
   printf 'Installing Imp server runtime at %s...\n' "$RELEASE_DIR"
 
+  RELEASE_CREATING=1
+  if ((FRESH_ONLY)); then RELEASE_PLACED=1; fi
   mkdir -p "$RELEASE_DIR"
   RELEASE_PLACED=1
 
@@ -793,8 +858,10 @@ fi
 NEXT_LINK="$DATA_DIR/.current.$$"
 rm -f -- "$NEXT_LINK"
 ln -s "$RELEASE_DIR" "$NEXT_LINK"
+if ((FRESH_ONLY)); then CURRENT_SWITCHED=1; fi
 mv -Tf -- "$NEXT_LINK" "$CURRENT_LINK"
 CURRENT_SWITCHED=1
+NEXT_LINK=""
 
 rm -rf -- "$FILES_BACKUP_DIR"
 mkdir -p "$FILES_BACKUP_DIR"
@@ -858,10 +925,12 @@ if ((START_SERVICES)); then
   printf 'Installing Imp systemd user services...\n'
 
   systemctl --user daemon-reload
-  systemctl --user reset-failed \
-    imp-relay.service \
-    imp-feed.service \
-    imp-gateway.service || true
+  if ((FRESH_ONLY)); then
+    FRESH_SERVICES_TOUCHED=1
+    systemctl --user reset-failed imp-relay.service imp-feed.service || true
+  else
+    systemctl --user reset-failed imp-relay.service imp-feed.service imp-gateway.service || true
+  fi
 
   systemctl --user enable \
     imp-relay.service \
@@ -942,6 +1011,8 @@ elif [[ "$CONNECTION" == direct ]] && ((!DIRECT_HAS_CREDENTIAL)); then
     die "could not obtain a Direct installer transaction identity"
   EDGE_TRANSACTION_OPTIONS=(--transaction "$edge_transaction")
   EDGE_PENDING=1
+  # A successful rollback does not attest that package/stock-unit state was restored.
+  EDGE_RESTORATION_UNCERTAIN=1
   "$BUNDLE_DIR/bin/imp-server" direct-edge enable "$PUBLIC_HOSTNAME" "$TARGET_UID" "${DIRECT_EDGE_OPTIONS[@]}" "${EDGE_TRANSACTION_OPTIONS[@]}"
   if [[ -e "$CONFIG_DIR/gateway.env" || -L "$CONFIG_DIR/gateway.env" ]]; then
     die "a Direct credential appeared during edge preparation; preserved without a verified token handoff"
@@ -960,6 +1031,8 @@ elif [[ "$CONNECTION" != ssh ]] && ((EXISTING_INSTALL)) &&
       printf 'Updating the existing Direct edge policy may ask for sudo; its hostname, topology and credential are kept.\n'
       EDGE_PENDING=1
       "$BUNDLE_DIR/bin/imp-server" direct-edge migrate "$TARGET_UID"
+      # On interruption, rollback may find an already-committed policy it cannot undo.
+      EDGE_RESTORATION_UNCERTAIN=1
       "$BUNDLE_DIR/bin/imp-server" direct-edge commit "$TARGET_UID"
       EDGE_PENDING=0
       ;;

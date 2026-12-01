@@ -255,40 +255,62 @@ or skip eligible owned edge-policy migration. At a later upgrade, again pass
 Every `install.sh` run holds an exclusive lock on
 `~/.local/state/imp-install.lock` from before it inspects the existing
 installation until it exits, so two runs for the same user cannot interleave.
-A second run exits with status 75 and changes nothing; retry after the first
-finishes. The lock file itself is not installation state. If the lock path, or
-`~/.local/state` in a fresh-only run, is a link or is writable by other users,
-the installer exits with status 76. Installers from v0.12.0 and earlier do not
-take this lock: don't run an older installer while a newer one is running.
+A second run exits with status 75; retry after the first finishes. The lock
+file itself is not installation state. An unsafe lock location exits with
+status 76. Standard installs can still use safely owned linked lock directories;
+fresh-only installs refuse linked ancestors. Installers from v0.12.0 and
+earlier do not take this lock; don't run one alongside a newer installer.
 
 ### Fresh-only installation and reports
 
-`--fresh-only` (advanced) installs only where it can verify, while holding the
-lock, that no Imp installation exists: no Imp files, links or units, no Direct
-edge marker, no leftover rollback backups, a reachable user manager, and the
-standard tools guided setup relies on (including `curl`, `flock`, `setsid`
-and `timeout`). It
-requires `--connection ssh` and an explicit `--tf-startup` file that is not a
-link and whose directories are not links, and it supports only Debian 12+ or
-Ubuntu 24.04+ on x86_64 with glibc 2.36+. Anything else, including state it
-can't determine, is refused with status 3 before any change. It never stops or
-disables the Direct gateway and never runs the Direct edge helper or `sudo`.
+`--fresh-only` (advanced) requires `--connection ssh`, an explicit
+`--tf-startup`, and Debian 12+ or Ubuntu 24.04+ on x86_64 with glibc 2.36+.
+Under the install lock, it checks that the user manager can confirm the Imp
+units are absent and that there are no Imp files, links, Direct edge marker,
+or unresolved rollback backups. It also checks the destination directories
+and their ancestors, including `.config`, `.config/systemd/user`,
+`.local/share`, `.local/state` and `.local/bin`. Missing directories are
+allowed; inaccessible or ambiguous state is not. It refuses to modify a
+startup file reached through a symbolic link. It never uses `sudo`, runs
+the Direct edge helper, or stops or disables the Direct gateway.
 
-If a fresh-only installation fails, rollback is reported complete only after
-the startup file holds its original bytes, the Imp units are gone from the user
-manager, the backups are removed and the directories this run created are gone,
-leaving no installation footprint. Otherwise the installer keeps the remaining
-files and backups for review and reports the rollback as incomplete.
+The strict path checks reject group- or other-writable paths and extended
+ACLs, including default ACLs. A group named after the login is not proof of
+exclusive membership. On Debian or Ubuntu systems using umask `002`, this
+may require the owner to review the permissions on their own directories
+before retrying. Imp doesn't change existing permissions to pass readiness.
 
-`--report FILE` writes one machine-readable result when the installer exits.
-FILE must be an absolute path under your home directory that doesn't exist yet,
-in a directory that is not a link and is not writable by other users. The
-report separates whether the installation completed (`transaction`) from
-whether anything was changed (`mutation`), the rollback outcome, what happened
-to the startup file (`startup`, `hook`) and service checks. It describes; it
-never changes the installation. If an otherwise successful installation can't
-publish its report, the installer exits with status 4 and leaves the
-installation in place.
+Fresh-only rollback is complete only after verifying the original startup
+bytes, unit absence, removal of directories created by the run, and absence
+of an installation footprint. Until then, the startup backup and available
+installer recovery evidence are retained. For an incomplete rollback,
+inspect `~/.imp-install-rollback.*`, any `*.imp-backup.*` next to the startup
+file, and the paths named by the installer. Do not remove recovery evidence
+or retry before reviewing the remaining state.
+
+`--report FILE` writes a result on exit. FILE must be an absolute path
+under your home directory that doesn't exist yet, in an existing safe
+directory. It separates transaction completion, mutation, rollback, startup
+and service results. `version=unknown` means the exit preceded bundle-version
+validation; it never attests to a completed installation or verified rollback.
+
+On failure, `rollback=complete` means the applicable restoration checks
+passed. Standard mode does not verify a clean footprint; `retained` means
+the installer deliberately left state, such as a Direct credential and its
+runtime or a committed SSH transition. `incomplete` means restoration failed
+or was not established; `services_unconfirmed` identifies unconfirmed service
+restoration. `not_needed` applies when the transaction completed or did not
+start mutating the installation.
+
+The installer flushes the temporary report before linking it into place,
+then flushes the containing directory. If either step fails after a
+successful install, it exits with status 4 and leaves the installation in
+place. A pre-publication failure leaves no report from this run. A
+directory-flush failure can leave a visible report with
+`transaction=completed` and `exit=0`; its crash durability is unconfirmed.
+After a failed installation, report failures preserve the original exit
+status. An automation caller must not infer durable publication from
+visibility or from a nonzero process status.
 
 **Managed**, **External**, **Direct**, and **Local** are desktop choices, not
 four server installation modes.

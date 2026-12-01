@@ -10,48 +10,113 @@
 IMP_INSTALL_LOCK="$HOME/.local/state/imp-install.lock"
 IMP_PROVISION_DIR="$HOME/.imp-provision"
 # Needed to evaluate readiness at all; checked first so a missing one never yields a later verdict.
-IMP_EVALUATION_TOOLS="uname id stat flock readlink getconf systemctl"
-# Needed by the supported guided installation path (acquisition, runner and installer).
-IMP_INSTALL_TOOLS="curl sha256sum cmp tar gzip mktemp base64 setsid timeout getconf df install ln mv sync"
+IMP_EVALUATION_TOOLS="uname id stat ls flock readlink getconf systemctl"
+# Needed by acquisition, the runner and the installer (including rollback and reports).
+IMP_INSTALL_TOOLS="bash curl sha256sum cmp tar gzip mktemp base64 setsid timeout df install dirname mkdir chmod cp cat ln mv rm rmdir sync tr"
 
-# Owned by the current user (or root when $2 is "root-ok") and not writable by other
-# users. Group write is accepted only for the user's own private group (a group named
-# after the user that is their primary group), the common umask 002 layout.
+# A matching username and group name say nothing about who can use that group.
+# GNU ls marks extended access and default ACLs with '+', and lookup failures with '?'.
 imp_owner_mode_ok() {
-  imp__om=$(stat -c '%u %g %a' -- "$1" 2>/dev/null) || return 1
+  imp__om=$(stat -c '%u %a' -- "$1" 2>/dev/null) || return 1
   imp__uid=$(id -u 2>/dev/null) || return 1
   case ${imp__om%% *} in
     "$imp__uid") ;;
-    0) [ "${2-}" = root-ok ] || return 1 ;;
+    0) [ "${2-}" = root-ok ] || [ "${2-}" = root-ancestor ] || return 1 ;;
     *) return 1 ;;
   esac
-  imp__perm=${imp__om##* }
-  imp__gid=${imp__om#* }
-  imp__gid=${imp__gid%% *}
-  imp__other=${imp__perm#"${imp__perm%?}"}
-  imp__group=${imp__perm%?}
-  imp__group=${imp__group#"${imp__group%?}"}
-  case $imp__other in [2367]) return 1 ;; esac
-  case $imp__group in
-    [2367])
-      [ "${imp__om%% *}" = "$imp__uid" ] && [ "$imp__gid" = "$(id -g 2>/dev/null)" ] &&
-        imp__user=$(id -un 2>/dev/null) && [ -n "$imp__user" ] && [ "$(id -gn 2>/dev/null)" = "$imp__user" ] ||
-        return 1
+  case ${imp__om##* } in
+    *[2367]? | *[2367])
+      # A root-owned sticky ancestor like /tmp protects existing trusted entries.
+      [ "${2-}" = root-ancestor ] && [ "${imp__om%% *}" = 0 ] && [ -k "$1" ] || return 1
       ;;
   esac
-  return 0
+  imp__listing=$(LC_ALL=C ls -ld -- "$1" 2>/dev/null) || return 1
+  case $imp__listing in ??????????" "* | ??????????." "*) return 0 ;; esac
+  return 1
 }
 
-# Conservative path contract for KIND (workdir, lock, report, startup, preseed):
-# every existing component below $HOME (or below / for a startup file outside
-# $HOME) must be a real directory, never a symlink, owned by the user (root
-# also allowed outside $HOME) with no group/other write bit. Read-only.
+# GNU stat uses lstat by default. Only ENOENT is absence, not permission or I/O errors.
+imp__entry_state() {
+  if [ -L "$1" ] || [ -e "$1" ]; then
+    imp__entry=present
+  elif imp__error=$(LC_ALL=C stat --printf='' -- "$1" 2>&1); then
+    imp__entry=present
+  else
+    case $imp__error in
+      *": No such file or directory") imp__entry=absent ;;
+      *) imp__entry=unknown ;;
+    esac
+  fi
+}
+
+# Standard installers can follow trusted links to the lock parent. Check the
+# directory containing each link and every component of its target, not just
+# the final canonical path; that would miss a writable directory along the way.
+imp__standard_lock_ok() (
+  [ "$1" = "$IMP_INSTALL_LOCK" ] || return 1
+  imp__walk=/
+  imp__pending=${1#/}
+  imp__links=0
+  while [ "$imp__pending" != imp-install.lock ]; do
+    imp__part=${imp__pending%%/*}
+    imp__pending=${imp__pending#*/}
+    case $imp__part in
+      '' | .) continue ;;
+      ..) imp__walk=${imp__walk%/*}; imp__walk=${imp__walk:-/}; continue ;;
+    esac
+    imp__next=${imp__walk%/}/$imp__part
+    if [ -L "$imp__next" ]; then
+      imp__owner=$(stat -c %u -- "$imp__next" 2>/dev/null) || return 1
+      [ "$imp__owner" = 0 ] || [ "$imp__owner" = "$(id -u)" ] || return 1
+      imp__links=$((imp__links + 1))
+      [ "$imp__links" -le 40 ] || return 1
+      # Preserve trailing newlines in the link target across command substitution.
+      imp__target=$(readlink -n -- "$imp__next" && printf .) || return 1
+      imp__target=${imp__target%.}
+      case $imp__target in /*) imp__walk=/; imp__target=${imp__target#/} ;; esac
+      imp__pending=$imp__target/$imp__pending
+      continue
+    fi
+    imp__entry_state "$imp__next"
+    case $imp__entry in
+      unknown) return 1 ;;
+      absent)
+        # mkdir -p cannot traverse an unresolved component followed by '..'.
+        case /$imp__pending/ in */../*) return 1 ;; esac
+        [ -w "$imp__walk" ] && imp_owner_mode_ok "$imp__walk"
+        return
+        ;;
+    esac
+    [ -d "$imp__next" ] && [ -r "$imp__next" ] && [ -x "$imp__next" ] &&
+      imp_owner_mode_ok "$imp__next" root-ancestor || return 1
+    imp__walk=$imp__next
+  done
+  imp_owner_mode_ok "$imp__walk" && imp__lock_file_ok "$1" "$imp__walk"
+)
+
+imp__lock_file_ok() {
+  [ ! -L "$1" ] || return 1
+  imp__entry_state "$1"
+  case $imp__entry in
+    absent) [ -w "$2" ] ;;
+    present) [ -f "$1" ] && [ -r "$1" ] && [ -w "$1" ] && imp_owner_mode_ok "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Strict walks trust the ancestors above HOME. Below HOME, or from / for an
+# external startup file, existing directories must be safe and traversable.
 imp_path_ok() {
   imp__kind=$1
   imp__path=$2
+  case $HOME in /*) ;; *) return 1 ;; esac
   case $imp__path in /*) ;; *) return 1 ;; esac
+  case $HOME/ in */./* | */../* | *//*) return 1 ;; esac
   case $imp__path/ in */./* | */../* | *//*) return 1 ;; esac
-  [ -d "$HOME" ] && imp_owner_mode_ok "$HOME" || return 1
+  case $imp__kind in directory | lock | lock-standard | workdir | optional-workdir | report | startup | preseed) ;; *) return 1 ;; esac
+  [ -d "$HOME" ] && [ -r "$HOME" ] && [ -x "$HOME" ] || return 1
+  if [ "$imp__kind" = lock-standard ]; then imp__standard_lock_ok "$imp__path"; return; fi
+  [ ! -L "$HOME" ] && imp_owner_mode_ok "$HOME" || return 1
   case $imp__path in
     "$HOME"/?*)
       imp__dir=$HOME
@@ -60,61 +125,142 @@ imp_path_ok() {
       ;;
     *)
       [ "$imp__kind" = startup ] || return 1
-      imp__dir=
+      imp__dir=/
       imp__rest=${imp__path#/}
       imp__owners=root-ok
       ;;
   esac
+  imp__missing_dir=0
   while :; do
     case $imp__rest in
       */*)
-        imp__dir=$imp__dir/${imp__rest%%/*}
+        imp__next=${imp__dir%/}/${imp__rest%%/*}
         imp__rest=${imp__rest#*/}
-        if [ -L "$imp__dir" ]; then return 1; fi
-        if [ -e "$imp__dir" ]; then
-          [ -d "$imp__dir" ] && imp_owner_mode_ok "$imp__dir" "$imp__owners" || return 1
-        elif [ "$imp__kind" != workdir ] && [ "$imp__kind" != lock ]; then
-          return 1
+        if [ "$imp__missing_dir" = 0 ]; then
+          imp__entry_state "$imp__next"
+          case $imp__entry in
+            present)
+              [ ! -L "$imp__next" ] && [ -d "$imp__next" ] && [ -r "$imp__next" ] &&
+                [ -x "$imp__next" ] && imp_owner_mode_ok "$imp__next" "$imp__owners" || return 1
+              ;;
+            absent)
+              case $imp__kind in directory | lock | optional-workdir) ;; *) return 1 ;; esac
+              [ -w "$imp__dir" ] || return 1
+              imp__missing_dir=1
+              ;;
+            *) return 1 ;;
+          esac
         fi
+        imp__dir=$imp__next
         ;;
       *) break ;;
     esac
   done
+  if [ "$imp__missing_dir" = 1 ]; then return 0; fi
+  imp__entry_state "$imp__path"
+  [ "$imp__entry" != unknown ] && [ ! -L "$imp__path" ] || return 1
   case $imp__kind in
-    workdir)
-      [ ! -L "$imp__path" ] && [ -d "$imp__path" ] && imp_owner_mode_ok "$imp__path" || return 1
-      [ "$(stat -c '%a' -- "$imp__path" 2>/dev/null)" = 700 ]
+    workdir | optional-workdir | directory)
+      if [ "$imp__entry" = absent ]; then
+        [ "$imp__kind" != workdir ] && [ -w "$imp__dir" ]
+      else
+        [ -d "$imp__path" ] && [ -r "$imp__path" ] && [ -w "$imp__path" ] && [ -x "$imp__path" ] &&
+          imp_owner_mode_ok "$imp__path" || return 1
+        [ "$imp__kind" = directory ] || [ "${imp__om##* }" = 700 ]
+      fi
       ;;
-    lock)
-      if [ -L "$imp__path" ]; then return 1; fi
-      [ ! -e "$imp__path" ] && return 0
-      [ -f "$imp__path" ] && imp_owner_mode_ok "$imp__path"
-      ;;
-    report)
-      [ ! -e "$imp__path" ] && [ ! -L "$imp__path" ]
-      ;;
+    lock) imp__lock_file_ok "$imp__path" "$imp__dir" ;;
+    report) [ "$imp__entry" = absent ] ;;
     startup)
-      [ ! -L "$imp__path" ] && [ -f "$imp__path" ] && [ -O "$imp__path" ] &&
-        [ -r "$imp__path" ] && [ -w "$imp__path" ]
+      [ -f "$imp__path" ] && [ -r "$imp__path" ] && [ -w "$imp__path" ] && [ -w "$imp__dir" ] &&
+        imp_owner_mode_ok "$imp__path"
       ;;
-    preseed)
-      [ ! -L "$imp__path" ] && [ -f "$imp__path" ] && [ -O "$imp__path" ]
-      ;;
+    preseed) [ -f "$imp__path" ] && [ -r "$imp__path" ] && imp_owner_mode_ok "$imp__path" ;;
     *) return 1 ;;
   esac
 }
 
-# Sets IMP_FOOTPRINT to absent, present or unknown. Unknown is never reported
-# as absent: a missing systemctl or a failed unit query leaves it unknown.
+imp__fresh_paths_ok() {
+  for imp__dest in .local/share/imp .local/state/imp .local/bin .config/imp .config/systemd/user/default.target.wants; do
+    imp_path_ok directory "$HOME/$imp__dest" || return 1
+  done
+}
+
+# Read-only observation of the root-managed Direct marker. Failure to see
+# inside /etc/imp does not prove that the marker is absent.
+imp__direct_entry() {
+  if [ ! -x /etc ]; then imp__entry=unknown; return; fi
+  imp__entry_state /etc/imp
+  [ "$imp__entry" = present ] || return 0
+  if [ -L /etc/imp ] || [ ! -d /etc/imp ] || [ ! -x /etc/imp ]; then
+    imp__entry=unknown
+    return
+  fi
+  imp__entry_state /etc/imp/direct-edge.json
+}
+
+# Only the successful, complete missing-unit response is evidence of absence.
+# The caller separately checks that the user manager answers show-environment.
+imp_fresh_unit_state() {
+  if ! imp__properties=$(systemctl --user show "$1" --property=LoadState,ActiveState,UnitFileState 2>/dev/null); then
+    echo unknown
+    return
+  fi
+  imp__load= imp__active= imp__enabled=unset
+  while IFS= read -r imp__property; do
+    case $imp__property in
+      LoadState=stub | LoadState=loaded | LoadState=not-found | LoadState=bad-setting | LoadState=error | LoadState=merged | LoadState=masked)
+        [ -z "$imp__load" ] || { echo unknown; return; }
+        imp__load=${imp__property#*=}
+        ;;
+      ActiveState=active | ActiveState=reloading | ActiveState=inactive | ActiveState=failed | ActiveState=activating | ActiveState=deactivating | ActiveState=maintenance | ActiveState=refreshing)
+        [ -z "$imp__active" ] || { echo unknown; return; }
+        imp__active=${imp__property#*=}
+        ;;
+      UnitFileState= | UnitFileState=enabled | UnitFileState=enabled-runtime | UnitFileState=linked | UnitFileState=linked-runtime | UnitFileState=alias | UnitFileState=masked | UnitFileState=masked-runtime | UnitFileState=static | UnitFileState=disabled | UnitFileState=indirect | UnitFileState=generated | UnitFileState=transient | UnitFileState=bad)
+        [ "$imp__enabled" = unset ] || { echo unknown; return; }
+        imp__enabled=${imp__property#*=}
+        ;;
+      *) echo unknown; return ;;
+    esac
+  done <<EOF
+$imp__properties
+EOF
+  case $imp__load:$imp__active:$imp__enabled in
+    :* | *::* | *:unset) echo unknown ;;
+    not-found:inactive:) echo absent ;;
+    *) echo present ;;
+  esac
+}
+
+# No argument means fresh-only evidence. Standard mode preserves the legacy
+# file tests and systemctl semantics, including empty LoadState.
 imp_footprint() {
   IMP_FOOTPRINT=absent
+  imp__mode=${1-}
+  case $imp__mode in
+    standard)
+      set -- /etc/imp/direct-edge.json
+      ;;
+    '')
+      if ! imp__fresh_paths_ok; then IMP_FOOTPRINT=unknown; return 0; fi
+      imp__direct_entry
+      IMP_FOOTPRINT=$imp__entry
+      set -- "$HOME/.config/systemd/user/default.target.wants/imp-relay.service" \
+        "$HOME/.config/systemd/user/default.target.wants/imp-feed.service" \
+        "$HOME/.config/systemd/user/default.target.wants/imp-gateway.service"
+      ;;
+    *) IMP_FOOTPRINT=unknown; return 0 ;;
+  esac
   for imp__p in "$HOME/.local/share/imp" "$HOME/.config/imp" "$HOME/.local/state/imp" \
     "$HOME/.local/bin/imp-action-consumer" "$HOME/.local/bin/imp-feed-watch" \
     "$HOME/.local/bin/imp-direct-wss" "$HOME/.config/systemd/user/imp-relay.service" \
-    "$HOME/.config/systemd/user/imp-feed.service" "$HOME/.config/systemd/user/imp-gateway.service" \
-    /etc/imp/direct-edge.json; do
+    "$HOME/.config/systemd/user/imp-feed.service" "$HOME/.config/systemd/user/imp-gateway.service" "$@"; do
     if [ -e "$imp__p" ] || [ -L "$imp__p" ]; then
       IMP_FOOTPRINT=present
+    elif [ "$imp__mode" != standard ] && [ "$IMP_FOOTPRINT" != present ]; then
+      imp__entry_state "$imp__p"
+      [ "$imp__entry" = absent ] || IMP_FOOTPRINT=$imp__entry
     fi
   done
   [ "$IMP_FOOTPRINT" = present ] && return 0
@@ -123,8 +269,14 @@ imp_footprint() {
     return 0
   fi
   imp__unknown=0
+  [ "$IMP_FOOTPRINT" != unknown ] || imp__unknown=1
   for imp__unit in imp-relay.service imp-feed.service imp-gateway.service; do
-    if systemctl --user is-active --quiet "$imp__unit" 2>/dev/null ||
+    if [ "$imp__mode" != standard ]; then
+      case $(imp_fresh_unit_state "$imp__unit") in
+        present) IMP_FOOTPRINT=present ;;
+        unknown) imp__unknown=1 ;;
+      esac
+    elif systemctl --user is-active --quiet "$imp__unit" 2>/dev/null ||
       systemctl --user is-enabled --quiet "$imp__unit" 2>/dev/null; then
       IMP_FOOTPRINT=present
     elif imp__loaded=$(systemctl --user show "$imp__unit" --property=LoadState --value 2>/dev/null); then
@@ -184,6 +336,20 @@ imp__missing_tools() {
   [ -z "$imp__missing" ]
 }
 
+# Enable/disable uses the user manager's configured unit paths, not just the
+# directory where the installer writes its unit files. Refuse alternate layouts.
+imp__default_unit_path() {
+  case ${XDG_CONFIG_HOME:-$HOME/.config} in "$HOME/.config") ;; *) return 1 ;; esac
+  [ -z "${SYSTEMD_UNIT_PATH-}" ] || return 1
+  imp__unit_path=$(systemctl --user show --property=UnitPath --value 2>/dev/null) || return 1
+  case "$imp__unit_path" in
+    "$HOME/.config/systemd/user.control "*)
+      case "$imp__unit_path " in *" $HOME/.config/systemd/user /etc/systemd/user "*) return 0 ;; esac
+      ;;
+  esac
+  return 1
+}
+
 # Rules 1-8 of the fresh-install verdict. Callers check evaluation tools first.
 imp__verdict_rules() {
   imp__uid=$(id -u 2>/dev/null) || imp__uid=
@@ -192,11 +358,11 @@ imp__verdict_rules() {
     0) echo unsupported_account; return 0 ;;
   esac
   if ! imp_platform_supported; then echo unsupported_platform; return 0; fi
-  if ! imp_path_ok lock "$IMP_INSTALL_LOCK"; then echo unsafe_paths; return 0; fi
-  if [ -e "$IMP_PROVISION_DIR" ] || [ -L "$IMP_PROVISION_DIR" ]; then
-    if ! imp_path_ok workdir "$IMP_PROVISION_DIR"; then echo unsafe_paths; return 0; fi
-  fi
-  for imp__backup in "$HOME"/.local/share/imp/.install-backup.*; do
+  if ! imp_path_ok lock "$IMP_INSTALL_LOCK" || ! imp__fresh_paths_ok; then echo unsafe_paths; return 0; fi
+  for imp__workdir in "$IMP_PROVISION_DIR" "$IMP_PROVISION_DIR/attempts" "$IMP_PROVISION_DIR/incoming"; do
+    if ! imp_path_ok optional-workdir "$imp__workdir"; then echo unsafe_paths; return 0; fi
+  done
+  for imp__backup in "$HOME"/.local/share/imp/.install-backup.* "$HOME"/.imp-install-rollback.*; do
     if [ -e "$imp__backup" ] || [ -L "$imp__backup" ]; then echo needs_recovery; return 0; fi
   done
   imp_footprint
@@ -209,6 +375,7 @@ imp__verdict_rules() {
     echo missing_prerequisites
     return 0
   fi
+  if ! imp__default_unit_path; then echo unsafe_paths; return 0; fi
   echo eligible
 }
 

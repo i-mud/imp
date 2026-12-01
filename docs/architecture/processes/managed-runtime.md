@@ -55,12 +55,16 @@ All installer runs for a user serialize on an exclusive `flock` of
 `~/.local/state/imp-install.lock`, taken before the footprint is inspected and
 held until the installer and every child holding its descriptor exit; a caller
 may pass an already-locked descriptor as fd 8. `deploy/host-readiness.sh` owns
-the footprint, the conservative no-symlink path contract, and the fresh-install
-verdict, which is only evaluated while the lock is held. `--fresh-only`
-refuses anything but a verified fresh supported host, skips every gateway and
-`direct-edge` step, and verifies its rollback (startup bytes, units, backups,
-created directories, footprint) before reporting it complete. `--report`
-publishes a write-once result whose failure never undoes a completed install.
+the footprint, path checks, and fresh verdict. The locked verdict is
+authoritative; the read-only observer is advisory. Fresh-only setup validates
+every destination before provisioning, refuses absent-looking but
+indeterminate state, and skips gateway and `direct-edge` work. Its rollback
+keeps private recovery evidence outside the installation footprint until
+startup bytes, unit absence, directory cleanup, and footprint all verify.
+Standard-mode reports distinguish restored state from deliberately retained
+Direct handoff or committed SSH state. A report failure never undoes a
+completed installation; a visible report alone does not prove that its
+directory entry was durably published.
 
 Fresh automatic Direct installation delegates the root-managed public edge to
 `imp_relay.direct_edge` (frozen role `direct-edge`): Debian/Ubuntu system-apt Caddy, direct DNS matching assigned

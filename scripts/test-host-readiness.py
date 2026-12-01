@@ -10,6 +10,7 @@ bash with set -euo pipefail, with real flock(2) locks on a real filesystem.
 """
 
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,13 +21,43 @@ READINESS = ROOT / "deploy/host-readiness.sh"
 # glibc: debian:12 2.36, ubuntu:24.04 2.39 (supported); debian:11 2.31, ubuntu:22.04 2.35 (not).
 IMAGES = {"debian:12": True, "ubuntu:24.04": True, "debian:11": False, "ubuntu:22.04": False}
 
+EVALUATION_TOOLS = "uname id stat ls flock readlink getconf systemctl".split()
+INSTALL_TOOLS = (
+    "bash curl sha256sum cmp tar gzip mktemp base64 setsid timeout df install dirname mkdir "
+    "chmod cp cat ln mv rm rmdir sync tr"
+).split()
 SYSTEMCTL = """#!/bin/sh
 [ "${1-}" = --user ] && shift
 op=${1-}
 for unit; do :; done
 case $op in
   is-active | is-enabled) [ -e "$HOME/.units/$op-$unit" ] ;;
-  show) [ -z "${SHOW_FAILS-}" ] || exit 1; echo not-found ;;
+  show)
+    if [ "$2" = --property=UnitPath ]; then
+      path=${MANAGER_CONFIG:-$HOME/.config}/systemd
+      printf '%s\\n' "$path/user.control $path/user /etc/systemd/user"
+      exit
+    fi
+    case ${SHOW_RESPONSE-} in
+      failed) exit 1 ;;
+      empty) exit 0 ;;
+    esac
+    if [ "$unit" = --value ]; then
+      echo not-found
+      exit
+    fi
+    if [ -e "$HOME/.units/is-enabled-$2" ]; then
+      printf '%s\\n' LoadState=loaded ActiveState=active UnitFileState=enabled
+    else
+      printf '%s\\n' ActiveState=inactive LoadState=not-found
+      case ${SHOW_RESPONSE-} in
+        malformed) echo UnitFileState=wrong ;;
+        missing_key) ;;
+        duplicate) printf '%s\\n' UnitFileState= LoadState=not-found ;;
+        *) echo UnitFileState= ;;
+      esac
+    fi
+    ;;
   show-environment) [ -z "${NO_MANAGER-}" ] ;;
   *) exit 1 ;;
 esac
@@ -39,11 +70,6 @@ L=$IMP_INSTALL_LOCK
 r() { printf '%s=%s\n' "$1" "$2"; }
 p() { if imp_path_ok "$1" "$2"; then r "$3" ok; else r "$3" refused; fi; }
 fresh() { rm -rf "$HOME"; mkdir -m 755 "$HOME"; }
-without() {
-  d=$(mktemp -d); for b in /shims /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
-    for f in "$b"/*; do n=${f##*/}; [ -e "$f" ] || continue; [ "$n" = "$1" ] || [ -e "$d/$n" ] || [ -L "$d/$n" ] || ln -s "$f" "$d/$n"; done
-  done; printf '%s' "$d"
-}
 
 fresh
 r observed "$(imp_observed_verdict)"
@@ -66,14 +92,52 @@ exec 8<>"$L"
 r locked_contended "$(imp_fresh_verdict_locked 8)"
 exec 7>&- 8>&-
 
-for tool in $IMP_EVALUATION_TOOLS curl setsid sync; do
-  fresh; d=$(without "$tool")
-  r "missing_$tool" "$(PATH=$d imp_observed_verdict)"
+tool_path=$(mktemp -d)
+for b in /shims /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  for f in "$b"/*; do
+    n=${f##*/}; [ -e "$f" ] || continue
+    [ -e "$tool_path/$n" ] || ln -s "$f" "$tool_path/$n"
+  done
 done
-fresh; d=$(without systemctl); PATH=$d imp_footprint; r footprint_no_systemctl "$IMP_FOOTPRINT"
-fresh; SHOW_FAILS=1 imp_footprint; r footprint_show_fails "$IMP_FOOTPRINT"
-fresh; r verdict_show_fails "$(SHOW_FAILS=1 imp_observed_verdict)"
-fresh; r verdict_no_manager "$(NO_MANAGER=1 imp_observed_verdict)"
+for tool in $IMP_EVALUATION_TOOLS $IMP_INSTALL_TOOLS; do
+  fresh
+  mv "$tool_path/$tool" "$tool_path/.removed"
+  r "missing_$tool" "$(PATH=$tool_path imp_observed_verdict)"
+  if [ "$tool" = systemctl ]; then
+    PATH=$tool_path imp_footprint; r footprint_no_systemctl "$IMP_FOOTPRINT"
+  fi
+  mv "$tool_path/.removed" "$tool_path/$tool"
+done
+fresh
+for response in failed empty malformed missing_key duplicate; do
+  SHOW_RESPONSE=$response imp_footprint; r "footprint_show_$response" "$IMP_FOOTPRINT"
+  r "verdict_show_$response" "$(SHOW_RESPONSE=$response imp_observed_verdict)"
+done
+SHOW_RESPONSE=empty imp_footprint standard
+r standard_empty_show "$IMP_FOOTPRINT"
+SHOW_RESPONSE=failed imp_footprint standard
+r standard_failed_show "$IMP_FOOTPRINT"
+r verdict_no_manager "$(NO_MANAGER=1 imp_observed_verdict)"
+r verdict_alternate_client_config "$(XDG_CONFIG_HOME=$HOME/custom imp_observed_verdict)"
+r verdict_alternate_manager_config "$(MANAGER_CONFIG=$HOME/custom imp_observed_verdict)"
+for dest in .local/bin .local/share .local/state .config .config/systemd/user .config/systemd/user/default.target.wants; do
+  fresh; mkdir -p "$HOME/$dest"; chmod 000 "$HOME/$dest"
+  r "verdict_inaccessible_$dest" "$(imp_observed_verdict)"
+  chmod 700 "$HOME/$dest"
+  mv "$HOME/$dest" "$HOME/target"; ln -s "$HOME/target" "$HOME/$dest"
+  r "verdict_linked_$dest" "$(imp_observed_verdict)"
+done
+fresh; mkdir -p "$HOME/.config/systemd/user/default.target.wants"
+ln -s /no-such-unit "$HOME/.config/systemd/user/default.target.wants/imp-relay.service"
+r verdict_existing_wants "$(imp_observed_verdict)"
+imp_footprint standard; r standard_existing_wants "$IMP_FOOTPRINT"
+fresh; mkdir -m 700 "$HOME/.imp-install-rollback.abcd"
+r verdict_rollback_marker "$(imp_observed_verdict)"
+imp_footprint; r footprint_rollback_marker "$IMP_FOOTPRINT"
+fresh; mkdir -m 700 "$HOME/.imp-provision"; mkdir -m 755 "$HOME/.imp-provision/attempts"
+r verdict_attempts_755 "$(imp_observed_verdict)"
+fresh; mkdir -m 700 "$HOME/.imp-provision"; ln -s "$HOME" "$HOME/.imp-provision/incoming"
+r verdict_incoming_link "$(imp_observed_verdict)"
 fresh; mkdir -p "$HOME/.config/imp"; r verdict_existing "$(imp_observed_verdict)"
 fresh; mkdir -p "$HOME/.units"; : > "$HOME/.units/is-enabled-imp-gateway.service"
 r verdict_gateway "$(imp_observed_verdict)"
@@ -88,9 +152,17 @@ fresh; p lock "$L" lock_absent_parents
 mkdir -p "$HOME/.local/state"; : > "$L"; p lock "$L" lock_file
 rm "$L"; ln -s "$HOME/target" "$L"; p lock "$L" lock_link
 fresh; mkdir "$HOME/real"; ln -s real "$HOME/.local"; p lock "$L" lock_linked_ancestor
+p lock-standard "$L" std_lock_linked_ancestor
+mkdir -p "$HOME/real/state"; p lock-standard "$L" std_lock_linked_parent
+chmod 775 "$HOME/real"; p lock-standard "$L" std_lock_unsafe_target
+chmod 700 "$HOME/real"; ln -s "$HOME/nowhere" "$L"; p lock-standard "$L" std_lock_linked_final
+fresh; mkdir -p "$HOME/open/real/state"; chmod 777 "$HOME/open"
+ln -s "$HOME/open/real" "$HOME/.local"; p lock-standard "$L" std_lock_unsafe_traversal
 r observe_linked_ancestor "$(imp_observe_lock)"
 fresh; mkdir -m 777 "$HOME/.local"; chmod 777 "$HOME/.local"; p lock "$L" lock_writable_ancestor
 fresh; mkdir -m 700 "$HOME/reports"; p report "$HOME/reports/r" report_new
+chmod 500 "$HOME/reports"; p report "$HOME/reports/r" report_unwritable_parent
+chmod 700 "$HOME/reports"
 : > "$HOME/reports/r"; p report "$HOME/reports/r" report_exists
 p report "$HOME/missing/r" report_missing_parent
 mkdir -m 700 "$HOME/real"; ln -s real "$HOME/linked"; p report "$HOME/linked/r" report_linked_parent
@@ -121,14 +193,27 @@ SUPPORTED = {
     "locked_again": "eligible",
     "after_close": "free",
     "locked_contended": "lock_not_held",
-    **{
-        f"missing_{tool}": "missing_prerequisites"
-        for tool in ("uname", "id", "stat", "flock", "readlink", "getconf", "systemctl", "curl", "setsid", "sync")
-    },
+    **{f"missing_{tool}": "missing_prerequisites" for tool in EVALUATION_TOOLS + INSTALL_TOOLS},
     "footprint_no_systemctl": "unknown",
-    "footprint_show_fails": "unknown",
-    "verdict_show_fails": "indeterminate",
+    **{f"footprint_show_{case}": "unknown" for case in ("failed", "empty", "malformed", "missing_key", "duplicate")},
+    **{f"verdict_show_{case}": "indeterminate" for case in ("failed", "empty", "malformed", "missing_key", "duplicate")},
+    **{
+        f"verdict_{case}_{dest}": "unsafe_paths"
+        for case in ("inaccessible", "linked")
+        for dest in (".local/bin", ".local/share", ".local/state", ".config", ".config/systemd/user",
+                     ".config/systemd/user/default.target.wants")
+    },
+    "standard_empty_show": "absent",
+    "standard_failed_show": "unknown",
     "verdict_no_manager": "missing_prerequisites",
+    "verdict_alternate_client_config": "unsafe_paths",
+    "verdict_alternate_manager_config": "unsafe_paths",
+    "verdict_existing_wants": "existing_installation",
+    "standard_existing_wants": "absent",
+    "verdict_rollback_marker": "needs_recovery",
+    "footprint_rollback_marker": "absent",
+    "verdict_attempts_755": "unsafe_paths",
+    "verdict_incoming_link": "unsafe_paths",
     "verdict_existing": "existing_installation",
     "verdict_gateway": "existing_installation",
     "verdict_recovery": "needs_recovery",
@@ -142,8 +227,14 @@ SUPPORTED = {
     "lock_link": "refused",
     "lock_linked_ancestor": "refused",
     "observe_linked_ancestor": "unsafe",
+    "std_lock_linked_ancestor": "ok",
+    "std_lock_linked_parent": "ok",
+    "std_lock_unsafe_target": "refused",
+    "std_lock_unsafe_traversal": "refused",
+    "std_lock_linked_final": "refused",
     "lock_writable_ancestor": "refused",
     "report_new": "ok",
+    "report_unwritable_parent": "ok",
     "report_exists": "refused",
     "report_missing_parent": "refused",
     "report_linked_parent": "refused",
@@ -160,21 +251,12 @@ SUPPORTED = {
 }
 # Platform is checked before anything that depends on the host's state.
 PLATFORM_FIRST = {
-    "observed",
-    "locked_free",
-    "locked_again",
-    "observed_held",
-    "verdict_show_fails",
-    "verdict_no_manager",
-    "verdict_existing",
-    "verdict_gateway",
-    "verdict_recovery",
-    "verdict_workdir_755",
-    "verdict_workdir_link",
-    *(k for k in SUPPORTED if k.startswith("missing_") and k not in (
-        "missing_uname", "missing_id", "missing_stat", "missing_flock", "missing_readlink", "missing_getconf",
-        "missing_systemctl")),
+    "observed", "locked_free", "locked_again",
+    *(f"missing_{tool}" for tool in INSTALL_TOOLS),
+    *(k for k in SUPPORTED if k.startswith("verdict_")),
 }
+# The observer validates the lock ancestry even before assessing platform support.
+PLATFORM_FIRST -= {"verdict_inaccessible_.local/state", "verdict_linked_.local/state"}
 
 
 def expected(supported):
@@ -205,33 +287,84 @@ def run(image, shell, work, *, user=True):
     return dict(line.split("=", 1) for line in done.stdout.splitlines())
 
 
-UPG = r"""
+SECURITY = r"""
 useradd -U -m -d /tmp/upg impupg
-chmod 750 /tmp/upg
-mkdir /tmp/upg/private /tmp/upg/shared
-chmod 775 /tmp/upg/private /tmp/upg/shared
-chown impupg:impupg /tmp/upg/private
-chown impupg:users /tmp/upg/shared
-exec setpriv --reuid=impupg --regid=impupg --init-groups env HOME=/tmp/upg sh -c '
+useradd -M -G impupg secondary
+useradd -M -g impupg primary
+chmod 755 /tmp/upg
+mkdir -p /tmp/upg/.local/state
+chmod 775 /tmp/upg/.local/state
+chown -R impupg:impupg /tmp/upg/.local
+for outsider in primary secondary; do
+  setpriv --reuid="$outsider" --regid="$(id -g "$outsider")" --init-groups test -w /tmp/upg/.local/state
+done
+as_owner() {
+  setpriv --reuid=impupg --regid=impupg --init-groups env HOME=/tmp/upg "$@"
+}
+as_owner "$1" -eu -c '
   . /imp/host-readiness.sh
-  for d in private shared; do
-    if imp_owner_mode_ok "/tmp/upg/$d"; then echo "$d=ok"; else echo "$d=refused"; fi
-  done'
+  printf "group=%s\n" "$(imp_observed_verdict)"
+  if imp_path_ok lock-standard "$IMP_INSTALL_LOCK"; then echo std_group=ok; else echo std_group=refused; fi
+'
+chmod 700 /tmp/upg/.local/state
+mkdir -m 711 /etc/imp
+as_owner "$1" -eu -c '. /imp/host-readiness.sh; printf "direct_absent=%s\n" "$(imp_observed_verdict)"'
+ln -s /no-such-target /etc/imp/direct-edge.json
+as_owner "$1" -eu -c '. /imp/host-readiness.sh; printf "direct_link=%s\n" "$(imp_observed_verdict)"'
+chmod 700 /etc/imp
+as_owner "$1" -eu -c '
+  . /imp/host-readiness.sh
+  printf "direct_unobservable=%s\n" "$(imp_observed_verdict)"
+  imp_footprint standard; printf "standard_direct=%s\n" "$IMP_FOOTPRINT"
+'
+setpriv --reuid="$2" --regid="$3" --clear-groups env HOME=/acl "$1" -eu -c '
+  . /imp/host-readiness.sh
+  for kind in default access; do
+    if imp_owner_mode_ok "$HOME/$kind"; then echo "$kind=ok"; else echo "$kind=refused"; fi
+  done
+  printf "default_lock=%s\n" "$(imp_observed_verdict)"
+  if imp_path_ok lock-standard "$IMP_INSTALL_LOCK"; then echo std_acl=ok; else echo std_acl=refused; fi
+'
 """
 
+SECURITY_EXPECTED = {
+    "group": "unsafe_paths", "std_group": "refused",
+    "direct_absent": "eligible", "direct_link": "existing_installation",
+    "direct_unobservable": "indeterminate", "standard_direct": "absent",
+    "default": "refused", "access": "refused",
+    "default_lock": "unsafe_paths", "std_acl": "refused",
+}
 
-def private_group(image, work):
-    """Group write is accepted only for the user's own private group (umask 002 layouts)."""
-    script = work / "upg.sh"
-    script.write_text(UPG)
+
+def security_fixtures(image, shell, work):
+    script = work / "security.sh"
+    script.write_text(SECURITY)
     done = subprocess.run(
         ["docker", "run", "--rm", "--network", "none", "-v", f"{READINESS}:/imp/host-readiness.sh:ro",
-         "-v", f"{script}:/imp/upg.sh:ro", image, "sh", "-eu", "/imp/upg.sh"],
+         "-v", f"{script}:/imp/security.sh:ro", "-v", f"{work / 'acl'}:/acl",
+         "-v", f"{work / 'shims'}:/shims:ro",
+         "-e", "PATH=/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", image, "sh", "-eu",
+         "/imp/security.sh", shell, str(os.getuid()), str(os.getgid())],
         capture_output=True, text=True, timeout=600,
     )
-    return dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line) | {
-        "rc": str(done.returncode)
-    }
+    if done.returncode:
+        sys.exit(f"FAIL: {image} {shell} security fixtures: {done.stdout}{done.stderr}")
+    return dict(line.split("=", 1) for line in done.stdout.splitlines())
+
+
+def make_acl_fixtures(home):
+    home.mkdir(mode=0o700)
+    # Linux POSIX ACL xattr v2: owner, named user, owning group, mask, others.
+    # Default ACLs do not change the directory's displayed octal mode.
+    for path, kind, mask in (("default", "default", 7), ("access", "access", 4), (".local", "default", 7)):
+        target = home / path
+        target.mkdir(mode=0o700)
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perm, uid) for tag, perm, uid in
+            ((1, 7, 0xFFFFFFFF), (2, mask, os.getuid() + 1), (4, 0, 0xFFFFFFFF),
+             (16, mask, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF))
+        )
+        os.setxattr(target, f"system.posix_acl_{kind}", acl)
 
 
 def main():
@@ -261,12 +394,14 @@ def main():
             failures.append(f"root account: {root.get('observed')}")
         else:
             print("debian:12 root: unsupported_account PASS")
+        make_acl_fixtures(work / "acl")
         for image in ("debian:12", "ubuntu:24.04"):
-            groups = private_group(image, work)
-            if groups != {"private": "ok", "shared": "refused", "rc": "0"}:
-                failures.append(f"{image} group write: {groups}")
-            else:
-                print(f"{image} group write: private group accepted, shared group refused PASS")
+            for shell in ("dash", "bash"):
+                security = security_fixtures(image, shell, work)
+                if security != SECURITY_EXPECTED:
+                    failures.append(f"{image} {shell} security fixtures: {security}")
+                else:
+                    print(f"{image} {shell}: group, ACL and external footprint cases PASS")
         if failures:
             sys.exit("FAIL:\n" + "\n".join(failures))
     print("host readiness: PASS")
