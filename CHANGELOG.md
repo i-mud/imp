@@ -10,6 +10,17 @@ public release versions.
 
 No changes yet.
 
+## [0.13.0] - 2026-12-01
+
+### Bug Fixes
+
+- **installer:** accept the stock systemd user-unit layout ([86ea9d7](https://github.com/i-mud/imp/commit/86ea9d7899ac516391efa54a29a34b630d63078d))
+- **installer:** fail closed on unsafe fresh installs and recovery ([4b5f672](https://github.com/i-mud/imp/commit/4b5f672a1bc1fc28d92a3e3c616d2d28bd992717))
+
+### Features
+
+- **installer:** serialize installs and add fresh-only mode with reports ([441b732](https://github.com/i-mud/imp/commit/441b7323520025c4fbf227ee82f3be9e9fe8e078))
+
 ## [0.12.0] - 2026-11-29
 
 ### Features
