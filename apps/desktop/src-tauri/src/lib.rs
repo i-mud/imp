@@ -4,6 +4,8 @@ mod mudlet;
 mod node;
 mod remote_access;
 mod runtime;
+#[cfg(imp_server_binding)]
+mod server_artifact;
 mod topmost;
 mod tray;
 mod tunnel;
@@ -103,6 +105,8 @@ fn alerts_muted(state: tauri::State<'_, tray::AlertMuteState>) -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     runtime::run_helper_if_requested();
+    #[cfg(imp_server_binding)]
+    server_artifact::retain_marker();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init())

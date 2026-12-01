@@ -401,14 +401,30 @@ supported and unsupported distributions in containers (Docker required):
 python scripts/test-host-readiness.py
 ```
 
-The shipped bundle's fresh-only installer is also exercised against a real systemd
-user manager (Docker, privileged container; the only fixture is the startup file):
+Run native fresh-only acceptance only inside a disposable VM or a dedicated
+isolated test environment (Docker, privileged container; the only fixture is
+the startup file). Do not run it on the owner's workstation. A privileged
+systemd container affected WSL binfmt/Windows interop and commit signing
+during F20. Masking the affected units mitigates that incident; it does not
+isolate the host from a privileged container.
 
 ```bash
 python scripts/test-native-fresh-only.py dist/server/imp-server-*-linux-x86_64.tar.gz ubuntu:24.04
 ```
 
 This is native installer evidence, not live TinyFugue gameplay acceptance.
+
+## Paired Windows candidates
+
+Use a successful **Windows Build** run for the commit being tested. Download
+both `Imp-windows-x64-nsis` (installer and `windows-build-receipt.json`) and
+`Imp-server-candidate` (archive, sidecar and manifest) from that same run.
+Check the commit and workflow run in the receipt, then compare the downloaded
+installer and archive SHA-256 values with the receipt and verify the server
+sidecar. Record the run, receipt and archive digest with the acceptance notes.
+Do not substitute a published or locally rebuilt archive, even at the same
+version. Candidate builds bind `preseeded` acquisition for later guided
+acceptance; this change adds no provisioning commands or UI.
 
 ## Before pushing
 

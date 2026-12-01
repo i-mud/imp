@@ -90,6 +90,30 @@ general security sandbox. Fake boundary controls (source-level doubles) are
 outside the kernel guard and keep their PATH/static checks. The guard is
 developer-only and needs a kernel with Landlock; there is no silent
 fallback. Upload and publication continue only after these gates pass.
+The server release job installs `strace` and sets `IMP_REQUIRE_EXEC_TRACE=1`;
+the no-privilege fresh-install trace must run rather than skip.
+
+## Windows and server artifact pairing
+
+The Windows build waits for the server job. It validates that run's archive,
+checksum sidecar, and internal build manifest before compiling the archive
+identity into the desktop. Release builds bind `release` acquisition;
+candidate builds bind `preseeded`. A development build with no binding
+inputs stays unbound. Acquisition mode is not runtime configuration.
+
+The Windows job extracts the actual NSIS installer and reads the marker in
+its packaged desktop executable. The receipt records the installer and
+packaged executable hashes, the binding, and the commit and workflow run
+identity. The publish job independently extracts the installer again and
+checks the receipt against that payload, the actual archive, the sidecar,
+the manifest, and the signed release version. A candidate receipt cannot
+pass the release check. The receipt and manifest are internal workflow
+artifacts, not public release assets.
+
+This binds the exact artifacts without assuming reproducible builds. The
+digest detects corruption or replacement of the server asset alone. It is
+not an independent publisher signature and cannot protect against a
+compromised desktop installer, repository, or build pipeline.
 
 ## Signing
 
@@ -114,9 +138,22 @@ failed, manually dispatch the `CI` workflow on the current `main` branch. The
 release job then reuses the prepared release after verifying its version,
 generated notes, commit message, and signature.
 
-If the version tag was successfully created but artifact building or GitHub
-Release publication failed, rerun the `Release` workflow for that existing tag.
-Do not create a replacement tag or manually change the version.
+If an annotated tag exists but no release was created, rerun the `Release`
+workflow for that tag. A failed-job rerun can reuse successful artifacts
+from an earlier attempt of the same run; the publish check compares their
+actual bytes and binding, not just attempt numbers or artifact names. A
+full rerun builds a new pair. If a rebuilt server no longer matches an
+earlier Windows installer, verification stops before publication. Rerun
+both builds together if no release exists.
+
+An existing GitHub Release for the tag, including a draft or a partial
+publication, stops automation. The workflow never uploads or replaces an
+individual asset on an existing release. If the published pair is already
+complete and matches, leave it in place. If it is incomplete, inconsistent,
+or cannot be verified, require operator review before any recovery; do not
+silently replace either component. Pre-binding releases remain usable as
+published and must not be retroactively rebuilt to add a binding. Do not
+create a replacement tag or manually change the version.
 
 ## Release invariants
 
