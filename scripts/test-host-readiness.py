@@ -35,7 +35,20 @@ case $op in
   show)
     if [ "$2" = --property=UnitPath ]; then
       path=${MANAGER_CONFIG:-$HOME/.config}/systemd
-      printf '%s\\n' "$path/user.control $path/user /etc/systemd/user"
+      run=/run/user/$(id -u)/systemd
+      case ${UNIT_LAYOUT-} in
+        stock) printf '%s\\n' "$path/user.control $run/user.control $run/transient $run/generator.early $path/user /etc/xdg/systemd/user /etc/systemd/user /run/systemd/user $HOME/.local/share/systemd/user /usr/lib/systemd/user" ;;
+        stock_other_uid) printf '%s\\n' "$path/user.control /run/user/0/systemd/user.control $run/transient $run/generator.early $path/user /etc/systemd/user" ;;
+        missing_config) printf '%s\\n' "$path/user.control $run/user.control $run/transient $run/generator.early /etc/xdg/systemd/user /etc/systemd/user" ;;
+        reordered) printf '%s\\n' "$path/user $path/user.control $run/user.control $run/transient $run/generator.early /etc/systemd/user" ;;
+        runtime_gap) printf '%s\\n' "$path/user.control $run/user.control $run/transient $path/user /etc/systemd/user" ;;
+        override) printf '%s\\n' "/srv/units /etc/systemd/user" ;;
+        empty) printf '\\n' ;;
+        newline) printf '%s\\n' "$path/user.control $path/user" "$HOME/redirected" ;;
+        relative) printf '%s\\n' "$path/user.control systemd/user" ;;
+        failed) exit 1 ;;
+        *) printf '%s\\n' "$path/user.control $path/user /etc/systemd/user" ;;
+      esac
       exit
     fi
     case ${SHOW_RESPONSE-} in
@@ -120,6 +133,13 @@ r standard_failed_show "$IMP_FOOTPRINT"
 r verdict_no_manager "$(NO_MANAGER=1 imp_observed_verdict)"
 r verdict_alternate_client_config "$(XDG_CONFIG_HOME=$HOME/custom imp_observed_verdict)"
 r verdict_alternate_manager_config "$(MANAGER_CONFIG=$HOME/custom imp_observed_verdict)"
+for layout in stock stock_other_uid missing_config reordered runtime_gap override empty newline relative failed; do
+  r "verdict_unitpath_$layout" "$(UNIT_LAYOUT=$layout imp_observed_verdict)"
+done
+r verdict_unitpath_client_override "$(UNIT_LAYOUT=stock SYSTEMD_UNIT_PATH=$HOME/units imp_observed_verdict)"
+r verdict_unitpath_client_override_append "$(UNIT_LAYOUT=stock SYSTEMD_UNIT_PATH=$HOME/units: imp_observed_verdict)"
+r verdict_unitpath_client_xdg_stock "$(UNIT_LAYOUT=stock XDG_CONFIG_HOME=$HOME/.config imp_observed_verdict)"
+r verdict_unitpath_manager_redirect_stock "$(UNIT_LAYOUT=stock MANAGER_CONFIG=$HOME/custom imp_observed_verdict)"
 for dest in .local/bin .local/share .local/state .config .config/systemd/user .config/systemd/user/default.target.wants; do
   fresh; mkdir -p "$HOME/$dest"; chmod 000 "$HOME/$dest"
   r "verdict_inaccessible_$dest" "$(imp_observed_verdict)"
@@ -207,6 +227,11 @@ SUPPORTED = {
     "standard_failed_show": "unknown",
     "verdict_no_manager": "missing_prerequisites",
     "verdict_alternate_client_config": "unsafe_paths",
+    **{f"verdict_unitpath_{case}": "unsafe_paths" for case in (
+        "stock_other_uid", "missing_config", "reordered", "runtime_gap", "override", "empty", "newline",
+        "relative", "failed", "client_override", "client_override_append", "manager_redirect_stock")},
+    "verdict_unitpath_stock": "eligible",
+    "verdict_unitpath_client_xdg_stock": "eligible",
     "verdict_alternate_manager_config": "unsafe_paths",
     "verdict_existing_wants": "existing_installation",
     "standard_existing_wants": "absent",

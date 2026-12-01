@@ -274,6 +274,12 @@ are allowed; inaccessible or ambiguous state is not. Imp refuses to modify
 a startup file reached through a symbolic link. It never uses `sudo`, runs
 the Direct edge helper, or stops or disables the Direct gateway.
 
+Fresh-only readiness reads the user manager's `UnitPath` only to confirm that
+`systemctl --user enable` will write to `~/.config/systemd/user`: that
+directory must be the manager's persistent unit directory, immediately after
+its control and runtime override directories. A redirected `XDG_CONFIG_HOME`
+or `SYSTEMD_UNIT_PATH`, or an unrecognized order, is refused.
+
 The strict path checks reject group- or other-writable paths and extended
 ACLs, including default ACLs. A group named after the login is not proof of
 exclusive membership. On Debian or Ubuntu systems using umask `002`, this

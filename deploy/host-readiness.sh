@@ -336,19 +336,32 @@ imp__missing_tools() {
   [ -z "$imp__missing" ]
 }
 
-# Enable/disable uses the user manager's configured unit paths, not just the
-# directory where the installer writes its unit files. Refuse alternate layouts.
-imp__default_unit_path() {
+# systemctl --user enable writes into the manager's persistent config directory,
+# derived from the manager's own XDG_CONFIG_HOME/HOME, not into every lookup path.
+# UnitPath lists it right after the control and runtime override directories, which
+# are derived from the same settings. Accept only that stock order (or the same
+# without a runtime directory); anything redirected or ambiguous is refused.
+imp__default_unit_path() (
   case ${XDG_CONFIG_HOME:-$HOME/.config} in "$HOME/.config") ;; *) return 1 ;; esac
   [ -z "${SYSTEMD_UNIT_PATH-}" ] || return 1
   imp__unit_path=$(systemctl --user show --property=UnitPath --value 2>/dev/null) || return 1
-  case "$imp__unit_path" in
-    "$HOME/.config/systemd/user.control "*)
-      case "$imp__unit_path " in *" $HOME/.config/systemd/user /etc/systemd/user "*) return 0 ;; esac
-      ;;
-  esac
-  return 1
-}
+  case $imp__unit_path in '' | *'
+'*) return 1 ;; esac
+  imp__uid=$(id -u 2>/dev/null) || return 1
+  imp__config=$HOME/.config/systemd
+  imp__runtime=/run/user/$imp__uid/systemd
+  set -f
+  # shellcheck disable=SC2086
+  set -- $imp__unit_path
+  set +f
+  [ "${1-}" = "$imp__config/user.control" ] || return 1
+  if [ "${2-}" = "$imp__runtime/user.control" ]; then
+    [ "${3-}" = "$imp__runtime/transient" ] && [ "${4-}" = "$imp__runtime/generator.early" ] &&
+      [ "${5-}" = "$imp__config/user" ]
+  else
+    [ "${2-}" = "$imp__config/user" ]
+  fi
+)
 
 # Rules 1-8 of the fresh-install verdict. Callers check evaluation tools first.
 imp__verdict_rules() {

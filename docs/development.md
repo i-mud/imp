@@ -401,6 +401,15 @@ supported and unsupported distributions in containers (Docker required):
 python scripts/test-host-readiness.py
 ```
 
+The shipped bundle's fresh-only installer is also exercised against a real systemd
+user manager (Docker, privileged container; the only fixture is the startup file):
+
+```bash
+python scripts/test-native-fresh-only.py dist/server/imp-server-*-linux-x86_64.tar.gz ubuntu:24.04
+```
+
+This is native installer evidence, not live TinyFugue gameplay acceptance.
+
 ## Before pushing
 
 ```bash
