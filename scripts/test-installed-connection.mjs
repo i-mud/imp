@@ -15,6 +15,9 @@ const [phase, tunnelConfig, fixturePort, screenshotArgument, diagnosticFixture, 
   process.argv.slice(3);
 const screenshotDirectory = screenshotArgument === '-' ? undefined : screenshotArgument;
 const browser = phase.startsWith('browser-');
+const diagnoseInstalled =
+  !browser && process.env.GITHUB_ACTIONS === 'true' && process.env.IMP_ACCEPTANCE_RUNNER === 'github-hosted';
+let lastClick;
 if (browser && !/^[a-f0-9]{24}$/.test(tunnelConfig ?? '')) {
   throw new Error('Browser acceptance requires its disposable page nonce');
 }
@@ -126,6 +129,7 @@ function visibleText(text) {
 
 async function click(selector, text) {
   await syncBrowserViewport();
+  if (diagnoseInstalled) lastClick = { started: performance.now(), stage: 'targeting' };
   const point = await waitFor(
     () =>
       evaluate(`(async () => {
@@ -140,12 +144,25 @@ async function click(selector, text) {
       const {x, y, width, height} = element.getBoundingClientRect();
       if (x !== before.x || y !== before.y || width !== before.width || height !== before.height) return null;
       const center = {x: x + width / 2, y: y + height / 2};
-      return element.contains(document.elementFromPoint(center.x, center.y)) ? center : null;
+      if (!element.contains(document.elementFromPoint(center.x, center.y))) return null;
+      if (${J(diagnoseInstalled)}) {
+        window.impAcceptanceClick?.observer.abort();
+        const observer = new AbortController();
+        const click = { observer, received: false, matched: false };
+        window.impAcceptanceClick = click;
+        document.addEventListener('click', event => {
+          click.received = true;
+          click.matched ||= event.composedPath().includes(element);
+        }, { capture: true, signal: observer.signal });
+      }
+      return center;
     })()`),
     text ?? selector,
   );
+  if (diagnoseInstalled) Object.assign(lastClick, { stage: 'dispatching', point });
   await cdp('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 });
   await cdp('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
+  if (diagnoseInstalled) lastClick.stage = 'acknowledged';
 }
 
 const J = JSON.stringify;
@@ -2091,6 +2108,55 @@ const phases = {
   },
 };
 
+async function reportInstalledUiFailure(error) {
+  const calls = [...String(error?.stack).matchAll(/test-installed-connection\.mjs:(\d+):\d+/g)]
+    .slice(0, 8)
+    .map((match) => Number(match[1]));
+  const click = lastClick && {
+    stage: lastClick.stage,
+    point: lastClick.point,
+    elapsedMs: Math.round(performance.now() - lastClick.started),
+  };
+  console.error('Installed interaction evidence:', JSON.stringify({ calls, click }));
+  const viewport = await evaluate(`(() => {
+    const connection = document.querySelector('.connection-dialog');
+    const action = document.querySelector('.action-dialog');
+    const active = document.activeElement;
+    const box = element => {
+      if (!element) return null;
+      const {x, y, width, height} = element.getBoundingClientRect();
+      return {x, y, width, height, visible: element.getClientRects().length > 0};
+    };
+    const controls = [...(connection?.querySelectorAll('input, button, summary, #managed-check-help, #managed-check-status') ?? [])]
+      .filter(el => el.getClientRects().length);
+    const view = document.querySelector('input[name="display-mode"]:checked')?.value;
+    return {
+      size: [innerWidth, innerHeight, outerWidth, outerHeight],
+      screen: [screen.width, screen.height, screen.availWidth, screen.availHeight],
+      scale: devicePixelRatio,
+      layout: ['compact', 'expanded'].includes(view) ? view : null,
+      visibility: document.visibilityState,
+      documentFocus: document.hasFocus(),
+      focus: !active || active === document.body ? 'body-or-none' :
+        connection?.contains(active) ? 'connection-dialog' :
+        action?.contains(active) ? 'action-dialog' :
+        active.matches(${J(MANAGE)}) ? 'manage-trigger' :
+        active.matches(${J(SETUP_TRIGGER)}) ? 'setup-trigger' : 'other',
+      click: window.impAcceptanceClick ? {
+        received: window.impAcceptanceClick.received, matched: window.impAcceptanceClick.matched
+      } : null,
+      settings: box(document.querySelector(${J(MANAGE)})),
+      expanded: box(document.querySelector('label:has(input[name="display-mode"][value="expanded"])')),
+      connection: box(connection),
+      controlCount: controls.length,
+      controls: controls.slice(0, 32).map(box),
+      action: box(action),
+      actionInput: box(action?.querySelector('input[type="text"]')),
+    };
+  })()`);
+  console.error('Installed viewport evidence:', JSON.stringify(viewport));
+}
+
 const environment = browser ? 'Controlled Chromium' : 'Installed';
 try {
   if (!Object.hasOwn(phases, phase)) throw new Error(`Unknown phase ${phase}`);
@@ -2122,6 +2188,12 @@ try {
   // Messages are fixed strings, but redact token- and digest-shaped runs in case a CDP error carries one.
   const message = String(error?.message).replace(/[A-Za-z0-9_-]{40,}/g, '[redacted]');
   console.error(`${environment} connection UI phase ${phase} failed: ${message}`);
+  process.exitCode = 1;
+  if (diagnoseInstalled) {
+    await Promise.race([reportInstalledUiFailure(error), delay(1000, undefined, { ref: false })]).catch(
+      () => {},
+    );
+  }
   if (phase === 'managed-diagnostic') {
     const text = await status().catch(() => null);
     const category = Object.entries(CHECK_COPY).find(([, prefix]) => text?.startsWith(prefix))?.[0];
@@ -2148,7 +2220,6 @@ try {
       mounted: !!document.getElementById('app')?.childElementCount };
   })()`).catch(() => null);
   console.error('Installed form state:', state);
-  process.exitCode = 1;
 } finally {
   if (clipboardUsed && !clearClipboard()) {
     console.error('The synthetic clipboard text could not be cleared');

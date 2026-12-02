@@ -249,9 +249,12 @@ jobs:
           $Receipt = 'apps/desktop/src-tauri/target/release/bundle/nsis/windows-build-receipt.json'
           python scripts/release-pairing.py receipt --mode candidate --directory server-artifact --installer $Installers[0].FullName --out $Receipt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $InstallerSha256 = (Get-Content -Raw $Receipt | ConvertFrom-Json).installerSha256
+          Write-Host "Installed acceptance candidate: $($Installers[0].Name) SHA256=$InstallerSha256"
           python scripts/release-pairing.py verify --mode candidate --directory server-artifact --installer $Installers[0].FullName --receipt $Receipt
 
       - name: Test installed first launch
+        id: installed
         timeout-minutes: 10
         env:
           IMP_ACCEPTANCE_RUNNER: ${{ runner.environment }}
@@ -261,11 +264,12 @@ jobs:
           -CheckConnectionUi -CheckManagedDiagnostic -ScreenshotDirectory "$env:RUNNER_TEMP/imp-connection-ui"
 
       - name: Upload installed connection screenshots
+        if: ${{ !cancelled() && (steps.installed.outcome == 'success' || steps.installed.outcome == 'failure') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: Imp-windows-connection-ui
           path: ${{ runner.temp }}/imp-connection-ui/*.png
-          if-no-files-found: error
+          if-no-files-found: ${{ steps.installed.outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 14
 
       - name: Upload NSIS installer
