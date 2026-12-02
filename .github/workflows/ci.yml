@@ -89,6 +89,9 @@ jobs:
 
           ./scripts/test-server-bundle.sh "${archives[0]}"
 
+      - name: Test server provisioning scripts
+        run: python scripts/test-server-provision.py dist/server/imp-server-*-linux-x86_64.tar.gz
+
       - name: Test server release packaging
         shell: bash
         run: |
@@ -152,6 +155,19 @@ jobs:
       - name: Exercise Direct code handoff and authenticated transport
         run: npm run test:direct-code
         timeout-minutes: 10
+
+      - name: Build and bind exact Linux SSH acceptance archive
+        run: |
+          ./scripts/build-server-bundle.sh
+          python scripts/release-pairing.py bind --mode candidate --directory dist/server --env-out "$GITHUB_ENV"
+
+      - name: Exercise Managed server setup with Linux OpenSSH
+        timeout-minutes: 10
+        run: |
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features runtime-acceptance
+          cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features runtime-acceptance --bin runtime-ownership-harness
+          python scripts/test-server-setup-ssh.py container \
+            apps/desktop/src-tauri/target/debug/runtime-ownership-harness "dist/server/$IMP_SERVER_ARCHIVE"
 
   release:
     name: semantic-release

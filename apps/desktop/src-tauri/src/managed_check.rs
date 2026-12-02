@@ -1,5 +1,5 @@
-//! Owns the explicit one-shot Managed SSH diagnostic, not the gameplay tunnel.
-//! Shares the gameplay retirement fault with the tunnel supervisor for admission.
+//! Owns admission for one-shot Managed SSH diagnostics and server setup.
+//! Shares the gameplay retirement fault without owning the gameplay tunnel.
 
 #[path = "managed_check/process.rs"]
 pub(crate) mod process;
@@ -140,7 +140,7 @@ impl ManagedCheck {
         self.gameplay_fault.load(Ordering::Acquire)
     }
 
-    fn admit(self: &Arc<Self>, id: u64) -> Result<ActiveCheck, CheckResult> {
+    pub(crate) fn admit(self: &Arc<Self>, id: u64) -> Result<ActiveCheck, CheckResult> {
         let mut state = self.state.lock();
         if state.retirement_fault.is_some() {
             return Err(CheckResult::RetirementUnconfirmed);
@@ -263,7 +263,9 @@ impl ManagedCheck {
     ) -> CheckResult {
         let deadline = Instant::now() + CHECK_BUDGET;
         match self.admit(id) {
-            Ok(active) => active.run(destination, deadline, run),
+            Ok(active) => active
+                .run_operation(destination, deadline, run)
+                .unwrap_or_else(|result| result),
             Err(result) => result,
         }
     }
@@ -299,38 +301,41 @@ impl Drop for SaveReservation {
     }
 }
 
-struct ActiveCheck(Option<Arc<ManagedCheck>>);
+pub(crate) struct ActiveCheck(Option<Arc<ManagedCheck>>);
 
 impl ActiveCheck {
-    fn run(
+    pub(crate) fn run_operation<T>(
         mut self,
         destination: Value,
         deadline: Instant,
-        run: impl FnOnce(&ManagedDestination, Instant, &AtomicBool) -> CheckOutcome,
-    ) -> CheckResult {
+        run: impl FnOnce(&ManagedDestination, Instant, &AtomicBool) -> Result<T, RetirementEvidence>,
+    ) -> Result<T, CheckResult> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let cancelled = &self.0.as_ref().unwrap().cancelled;
             if cancelled.load(Ordering::Acquire) {
-                Ok(CheckResult::Cancelled)
+                Ok(Err(CheckResult::Cancelled))
             } else if let Some(destination) = ManagedDestination::from_check_input(destination) {
-                run(&destination, deadline, cancelled)
+                run(&destination, deadline, cancelled).map(Ok)
             } else {
-                Ok(CheckResult::InvalidDestination)
+                Ok(Err(CheckResult::InvalidDestination))
             }
         }))
         .unwrap_or(Err(RetirementEvidence::WorkerLost));
         self.finish(result)
     }
 
-    fn finish(&mut self, result: CheckOutcome) -> CheckResult {
+    fn finish<T>(
+        &mut self,
+        result: Result<Result<T, CheckResult>, RetirementEvidence>,
+    ) -> Result<T, CheckResult> {
         let owner = self.0.take().expect("active check");
         let mut state = owner.state.lock();
         let response = match result {
             Err(evidence) => {
                 state.retirement_fault = Some(evidence);
-                CheckResult::RetirementUnconfirmed
+                Err(CheckResult::RetirementUnconfirmed)
             }
-            Ok(_) if owner.cancelled.load(Ordering::Acquire) => CheckResult::Cancelled,
+            Ok(_) if owner.cancelled.load(Ordering::Acquire) => Err(CheckResult::Cancelled),
             Ok(result) => result,
         };
         state.active = None;
@@ -342,7 +347,7 @@ impl ActiveCheck {
 impl Drop for ActiveCheck {
     fn drop(&mut self) {
         if self.0.is_some() {
-            self.finish(Err(RetirementEvidence::WorkerLost));
+            let _ = self.finish::<()>(Err(RetirementEvidence::WorkerLost));
         }
     }
 }
@@ -359,7 +364,9 @@ pub(crate) async fn check_managed_connection(
         Err(result) => return Ok(result),
     };
     Ok(tauri::async_runtime::spawn_blocking(move || {
-        active.run(destination, deadline, process::run)
+        active
+            .run_operation(destination, deadline, process::run)
+            .unwrap_or_else(|result| result)
     })
     .await
     .unwrap_or(CheckResult::RetirementUnconfirmed))
@@ -490,8 +497,8 @@ mod tests {
         let queued = check.admit(2).unwrap();
         check.cancel(2);
         assert_eq!(
-            queued.run(alias(), Instant::now(), unexpected),
-            CheckResult::Cancelled
+            queued.run_operation::<CheckResult>(alias(), Instant::now(), unexpected),
+            Err(CheckResult::Cancelled)
         );
         assert_eq!(
             check.run_with(3, alias(), |_, _, _| Ok(CheckResult::Live)),
@@ -555,7 +562,10 @@ mod tests {
         drop(second);
         let mut active = check.admit(3).unwrap();
         assert!(check.reserve_save().is_err());
-        assert_eq!(active.finish(Ok(CheckResult::Live)), CheckResult::Live);
+        assert_eq!(
+            active.finish(Ok(Ok(CheckResult::Live))),
+            Ok(CheckResult::Live)
+        );
         assert!(check.reserve_save().is_ok());
     }
 
@@ -595,7 +605,10 @@ mod tests {
             )),
             CheckResult::Cancelled
         );
-        assert_eq!(active.finish(Ok(CheckResult::Live)), CheckResult::Cancelled);
+        assert_eq!(
+            active.finish(Ok(Ok(CheckResult::Live))),
+            Err(CheckResult::Cancelled)
+        );
         waiter.join().unwrap();
         assert_eq!(
             check.begin_shutdown(),
@@ -681,8 +694,8 @@ mod tests {
         let waiter =
             thread::spawn(move || other.settled_state(Instant::now() + Duration::from_secs(60)));
         assert_eq!(
-            active.finish(Err(RetirementEvidence::WorkerLost)),
-            CheckResult::RetirementUnconfirmed
+            active.finish::<()>(Err(RetirementEvidence::WorkerLost)),
+            Err(CheckResult::RetirementUnconfirmed)
         );
         let faulted = CheckState {
             restart_required: true,

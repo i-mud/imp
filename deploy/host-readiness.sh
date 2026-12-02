@@ -12,7 +12,7 @@ IMP_PROVISION_DIR="$HOME/.imp-provision"
 # Needed to evaluate readiness at all; checked first so a missing one never yields a later verdict.
 IMP_EVALUATION_TOOLS="uname id stat ls flock readlink getconf systemctl"
 # Needed by acquisition, the runner and the installer (including rollback and reports).
-IMP_INSTALL_TOOLS="bash curl sha256sum cmp tar gzip mktemp base64 setsid timeout df install dirname mkdir chmod cp cat ln mv rm rmdir sync tr"
+IMP_INSTALL_TOOLS="bash curl sha256sum cmp tar gzip mktemp base64 setsid timeout df install dirname mkdir chmod cp cat ln mv rm rmdir sync tr date sleep"
 
 # A matching username and group name say nothing about who can use that group.
 # GNU ls marks extended access and default ACLs with '+', and lookup failures with '?'.

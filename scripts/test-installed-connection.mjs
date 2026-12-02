@@ -1614,6 +1614,26 @@ async function managedRoundTrip() {
 }
 
 const phases = {
+  async 'server-setup-capability'() {
+    const option = process.argv.indexOf('--server-archive-manifest');
+    ok(option >= 0, 'Missing the candidate server archive manifest');
+    const manifest = readFileSync(process.argv[option + 1], 'utf8');
+    const version = /^IMP_SERVER_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/m.exec(manifest)?.[1];
+    const digest = /^IMP_SERVER_ARCHIVE_SHA256=([a-f0-9]{64})\r?$/m.exec(manifest)?.[1];
+    ok(version && digest, 'Candidate server archive manifest is invalid');
+    await waitFor(
+      () => evaluate('typeof window.__TAURI_INTERNALS__?.invoke === "function"'),
+      'the installed native invoke bridge',
+    );
+    const capability = await evaluate('window.__TAURI_INTERNALS__.invoke("server_setup_capability")');
+    ok(
+      capability?.available === true &&
+        capability.version === version &&
+        capability.source === 'preseeded' &&
+        capability.archiveSha256 === digest,
+      'Installed desktop capability does not match the candidate server archive',
+    );
+  },
   async first() {
     await openManager('setup');
     await dialogShows('No connection configured');
@@ -2168,12 +2188,14 @@ async function reportInstalledUiFailure(error) {
 const environment = browser ? 'Controlled Chromium' : 'Installed';
 try {
   if (!Object.hasOwn(phases, phase)) throw new Error(`Unknown phase ${phase}`);
-  const fresh = ['first', 'deferred', 'invalid', 'managed-round-trip'].includes(phase);
+  const fresh = ['first', 'deferred', 'invalid', 'managed-round-trip', 'server-setup-capability'].includes(
+    phase,
+  );
   await cdp('Network.enable');
   if (browser) {
     await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setupManagedCheckBrowser})()` });
     await reloadPage();
-  } else if (!['managed-diagnostic', 'managed-round-trip'].includes(phase)) {
+  } else if (!['managed-diagnostic', 'managed-round-trip', 'server-setup-capability'].includes(phase)) {
     // Imp's own first navigation must commit first; reloading a pending navigation would cancel it.
     await waitFor(
       () =>

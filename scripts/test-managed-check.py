@@ -489,6 +489,7 @@ class WindowsStartup:
     def __init__(self, installed_root=None):
         self.installed_root = installed_root
         self.correct_independent = None
+        self.command_audit = None
         self.summary = {"phase": "tools", "config": "not-checked", "observation": "error"}
         for side in EVIDENCE:
             self.summary[side] = ["unidentified"]
@@ -801,7 +802,7 @@ def authorized_correction(root, login, file_id, **proof):
 
 
 @contextmanager
-def windows_server(root, startup, *, listener=None):
+def windows_server(root, startup, *, listener=None, command_sessions=False):
     with startup.stage("tools"):
         client, server, generator = (openssh(name) for name in ("ssh", "sshd", "ssh-keygen"))
         if not all(tool.is_file() for tool in (client, server, generator)):
@@ -864,7 +865,7 @@ KbdInteractiveAuthentication no
 AllowTcpForwarding local
 PermitOpen {HOST}:8787{jump_permit}
 AllowAgentForwarding no
-MaxSessions 0
+MaxSessions {int(command_sessions)}
 LogLevel DEBUG3
 """,
             encoding="utf-8",
@@ -908,10 +909,14 @@ LogLevel DEBUG3
                 startup.summary["authorizedKeysCorrection"] = status
                 return fingerprint is not None
 
+            if command_sessions:
+                # Only expose an observation, never the command-bearing server log.
+                startup.command_audit = lambda: b"Starting session: command for " in evidence_tail(log)
             startup.correct_independent = correct
             yield username, port, jump_target, permit, [sys.executable, "-u", str(ENDPOINT)]
         finally:
             startup.correct_independent = None
+            startup.command_audit = None
             try:
                 if startup.summary["phase"] != "ready":
                     startup.observe("server", log, root=root, login=identity, server_process=process)
