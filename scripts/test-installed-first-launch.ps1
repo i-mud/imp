@@ -390,6 +390,77 @@ function Assert-SingleNode([string]$Log) {
     }
 }
 
+function Write-ConnectionUiFailureEvidence($Process) {
+    $Evidence = [ordered]@{
+        probe = 'failed'
+        desktopLive = $null
+        launcherEnv = !$PolicyActive
+        policy = $PolicyActive
+        foreground = $null
+        window = $null
+        windowWidth = $null
+        windowHeight = $null
+        clientWidth = $null
+        clientHeight = $null
+        dpi = $null
+    }
+    try {
+        $Process.Refresh()
+        $Evidence.desktopLive = !$Process.HasExited
+        if (!('Imp.ConnectionUiWindow' -as [type])) {
+            Add-Type -Namespace Imp -Name ConnectionUiWindow -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+public delegate bool EnumProc(IntPtr window, IntPtr parameter);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+// The first visible top-level window of exactly this process.
+public static IntPtr FindWindow(uint processId) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate (IntPtr window, IntPtr parameter) {
+        uint owner;
+        GetWindowThreadProcessId(window, out owner);
+        if (owner != processId || !IsWindowVisible(window)) return true;
+        found = window;
+        return false;
+    }, IntPtr.Zero);
+    return found;
+}
+'@
+        }
+        $Foreground = [Imp.ConnectionUiWindow]::GetForegroundWindow()
+        [uint32]$OwnerPid = 0
+        $Evidence.foreground = if ($Foreground -eq [IntPtr]::Zero) { 'none' }
+        elseif ($Evidence.desktopLive -and
+            [Imp.ConnectionUiWindow]::GetWindowThreadProcessId($Foreground, [ref]$OwnerPid) -ne 0 -and
+            $OwnerPid -eq $Process.Id) { 'desktop' }
+        else { 'other' }
+        if ($Evidence.desktopLive) {
+            $Window = [Imp.ConnectionUiWindow]::FindWindow([uint32]$Process.Id)
+            $Evidence.window = $Window -ne [IntPtr]::Zero
+            if ($Evidence.window) {
+                $Rect = [Imp.ConnectionUiWindow+Rect]::new()
+                if ([Imp.ConnectionUiWindow]::GetWindowRect($Window, [ref]$Rect)) {
+                    $Evidence.windowWidth = $Rect.Right - $Rect.Left
+                    $Evidence.windowHeight = $Rect.Bottom - $Rect.Top
+                }
+                if ([Imp.ConnectionUiWindow]::GetClientRect($Window, [ref]$Rect)) {
+                    $Evidence.clientWidth = $Rect.Right - $Rect.Left
+                    $Evidence.clientHeight = $Rect.Bottom - $Rect.Top
+                }
+                $Dpi = [Imp.ConnectionUiWindow]::GetDpiForWindow($Window)
+                if ($Dpi) { $Evidence.dpi = $Dpi }
+            }
+        }
+        $Evidence.probe = 'ok'
+    } catch { }
+    Write-Host "connection-ui-native-evidence: $($Evidence | ConvertTo-Json -Compress)"
+}
+
 function Invoke-ConnectionUi($Process, [string]$Phase, [int]$FixturePort = 0, [string]$ManagedFixtureDirectory) {
     $Listeners = @(Wait-DebugListener $Process 15)
     if (!$Listeners) { throw 'Expected a loopback WebView2 debugger' }
@@ -408,7 +479,12 @@ function Invoke-ConnectionUi($Process, [string]$Phase, [int]$FixturePort = 0, [s
     elseif ($ManagedFixtureDirectory) { $Arguments += '-' }
     if ($ManagedFixtureDirectory) { $Arguments += $ManagedFixtureDirectory, $Process.Id }
     & $Node @Arguments
-    if ($LASTEXITCODE) { throw [IO.InvalidDataException]::new("Installed connection UI phase failed: $Phase") }
+    if ($LASTEXITCODE) {
+        if ($env:GITHUB_ACTIONS -eq 'true' -and $env:IMP_ACCEPTANCE_RUNNER -eq 'github-hosted') {
+            try { Write-ConnectionUiFailureEvidence $Process } catch { }
+        }
+        throw [IO.InvalidDataException]::new("Installed connection UI phase failed: $Phase")
+    }
 }
 
 function Assert-NoManagedRuntime([string]$Log) {

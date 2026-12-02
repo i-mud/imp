@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 
+import { createClickTracker } from './installed-click-evidence.mjs';
 import { setupManagedCheckBrowser } from './managed-check-browser-fixture.mjs';
 
 // PowerShell verifies installed WebView ownership; the browser mode needs a dedicated headless profile.
@@ -15,6 +16,9 @@ const [phase, tunnelConfig, fixturePort, screenshotArgument, diagnosticFixture, 
   process.argv.slice(3);
 const screenshotDirectory = screenshotArgument === '-' ? undefined : screenshotArgument;
 const browser = phase.startsWith('browser-');
+const diagnoseInstalled =
+  !browser && process.env.GITHUB_ACTIONS === 'true' && process.env.IMP_ACCEPTANCE_RUNNER === 'github-hosted';
+const clicks = createClickTracker();
 if (browser && !/^[a-f0-9]{24}$/.test(tunnelConfig ?? '')) {
   throw new Error('Browser acceptance requires its disposable page nonce');
 }
@@ -126,6 +130,7 @@ function visibleText(text) {
 
 async function click(selector, text) {
   await syncBrowserViewport();
+  const interaction = clicks.begin();
   const point = await waitFor(
     () =>
       evaluate(`(async () => {
@@ -140,12 +145,39 @@ async function click(selector, text) {
       const {x, y, width, height} = element.getBoundingClientRect();
       if (x !== before.x || y !== before.y || width !== before.width || height !== before.height) return null;
       const center = {x: x + width / 2, y: y + height / 2};
-      return element.contains(document.elementFromPoint(center.x, center.y)) ? center : null;
+      if (!element.contains(document.elementFromPoint(center.x, center.y))) return null;
+      if (${J(diagnoseInstalled)}) {
+        // Each interaction owns one observer; a later successful targeting replaces it.
+        window.impAcceptanceClick?.observer.abort();
+        const observer = new AbortController();
+        const click = { id: ${J(interaction)}, observer, received: false, matched: false };
+        window.impAcceptanceClick = click;
+        document.addEventListener('click', event => {
+          click.received = true;
+          click.matched ||= event.composedPath().includes(element);
+        }, { capture: true, signal: observer.signal });
+      }
+      return center;
     })()`),
     text ?? selector,
   );
+  clicks.dispatching(interaction, point);
   await cdp('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 });
   await cdp('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
+  clicks.acknowledged(interaction);
+  if (diagnoseInstalled) {
+    // Both events of a label click have run by the release acknowledgement. The page may be
+    // replaced by the click itself, so a missing or stale answer is recorded as unavailable.
+    const observation = await Promise.race([
+      evaluate(`(() => {
+        const click = window.impAcceptanceClick;
+        click?.observer.abort();
+        return click && { id: click.id, received: click.received, matched: click.matched };
+      })()`),
+      delay(1000, undefined, { ref: false }),
+    ]).catch(() => undefined);
+    clicks.observed(interaction, observation);
+  }
 }
 
 const J = JSON.stringify;
@@ -306,6 +338,7 @@ async function assertNoSecrets(secrets = [], typing = false) {
 // Real key events: key name, virtual key code, optional text that makes the browser treat it as typing.
 const KEYS = { Tab: [9], Enter: [13, '\r'], Escape: [27], Backspace: [8], ' ': [32, ' ', 'Space'] };
 async function press(name, shift = false) {
+  clicks.keyboard();
   const [windowsVirtualKeyCode, text, code = name] = KEYS[name];
   const modifiers = shift ? 8 : 0;
   const base = { key: name, code, windowsVirtualKeyCode, modifiers };
@@ -2091,6 +2124,47 @@ const phases = {
   },
 };
 
+async function reportInstalledUiFailure(error) {
+  const calls = [...String(error?.stack).matchAll(/test-installed-connection\.mjs:(\d+):\d+/g)]
+    .slice(0, 8)
+    .map((match) => Number(match[1]));
+  console.error('Installed interaction evidence:', JSON.stringify({ calls, click: clicks.report() }));
+  const viewport = await evaluate(`(() => {
+    const connection = document.querySelector('.connection-dialog');
+    const action = document.querySelector('.action-dialog');
+    const active = document.activeElement;
+    const box = element => {
+      if (!element) return null;
+      const {x, y, width, height} = element.getBoundingClientRect();
+      return {x, y, width, height, visible: element.getClientRects().length > 0};
+    };
+    const controls = [...(connection?.querySelectorAll('input, button, summary, #managed-check-help, #managed-check-status') ?? [])]
+      .filter(el => el.getClientRects().length);
+    const view = document.querySelector('input[name="display-mode"]:checked')?.value;
+    return {
+      size: [innerWidth, innerHeight, outerWidth, outerHeight],
+      screen: [screen.width, screen.height, screen.availWidth, screen.availHeight],
+      scale: devicePixelRatio,
+      layout: ['compact', 'expanded'].includes(view) ? view : null,
+      visibility: document.visibilityState,
+      documentFocus: document.hasFocus(),
+      focus: !active || active === document.body ? 'body-or-none' :
+        connection?.contains(active) ? 'connection-dialog' :
+        action?.contains(active) ? 'action-dialog' :
+        active.matches(${J(MANAGE)}) ? 'manage-trigger' :
+        active.matches(${J(SETUP_TRIGGER)}) ? 'setup-trigger' : 'other',
+      settings: box(document.querySelector(${J(MANAGE)})),
+      expanded: box(document.querySelector('label:has(input[name="display-mode"][value="expanded"])')),
+      connection: box(connection),
+      controlCount: controls.length,
+      controls: controls.slice(0, 32).map(box),
+      action: box(action),
+      actionInput: box(action?.querySelector('input[type="text"]')),
+    };
+  })()`).catch(() => 'unavailable');
+  console.error('Installed viewport evidence:', JSON.stringify(viewport));
+}
+
 const environment = browser ? 'Controlled Chromium' : 'Installed';
 try {
   if (!Object.hasOwn(phases, phase)) throw new Error(`Unknown phase ${phase}`);
@@ -2122,6 +2196,14 @@ try {
   // Messages are fixed strings, but redact token- and digest-shaped runs in case a CDP error carries one.
   const message = String(error?.message).replace(/[A-Za-z0-9_-]{40,}/g, '[redacted]');
   console.error(`${environment} connection UI phase ${phase} failed: ${message}`);
+  process.exitCode = 1;
+  if (diagnoseInstalled) {
+    const reported = await Promise.race([
+      reportInstalledUiFailure(error).then(() => true),
+      delay(1000, false, { ref: false }),
+    ]).catch(() => false);
+    if (!reported) console.error('Installed failure evidence: incomplete');
+  }
   if (phase === 'managed-diagnostic') {
     const text = await status().catch(() => null);
     const category = Object.entries(CHECK_COPY).find(([, prefix]) => text?.startsWith(prefix))?.[0];
@@ -2148,7 +2230,6 @@ try {
       mounted: !!document.getElementById('app')?.childElementCount };
   })()`).catch(() => null);
   console.error('Installed form state:', state);
-  process.exitCode = 1;
 } finally {
   if (clipboardUsed && !clearClipboard()) {
     console.error('The synthetic clipboard text could not be cleared');
