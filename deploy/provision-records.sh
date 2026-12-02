@@ -40,6 +40,11 @@ imp_record_print() {
   done
 }
 
+imp_attempt_evidence() {
+  imp_record_print o_ "$IMP_OUTCOME_KEYS" 'IMP1 o_'
+  if [ "$o_report" = ok ]; then imp_record_print r_ "$IMP_REPORT_KEYS" 'IMP1 r_'; fi
+}
+
 imp_record_read() {
   [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ] && imp_owner_mode_ok "$1" || return 1
   rec_size=$(stat -c %s -- "$1") && [ "$rec_size" -le 4096 ] || return 1
@@ -122,6 +127,8 @@ imp_report_capture() {
 
 # Validate the complete row, not just the disposition, before trusting any
 # attempt. A usable report has to agree with the outcome that refers to it.
+# The live install binds digest and report version to its request; a historical
+# read has no such binding and validates these values against their disk grammar.
 imp_read_outcome() {
   imp_record_read "$1" o_ "$IMP_OUTCOME_KEYS" || return 1
   [ "$o_format" = 1 ] && [ "$o_attempt" = "$2" ] && imp_attempt_id_ok "$o_attempt" || return 1

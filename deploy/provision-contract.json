@@ -21,7 +21,7 @@
     "lock": "absent|free|held|unsafe",
     "verdict": "eligible|unsupported_account|unsupported_platform|missing_prerequisites|unsafe_paths|needs_recovery|indeterminate|existing_installation|install_in_progress",
     "attempt_id": "[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}|none",
-    "attempt_state": "running|installed|installed_unverified|failed_no_changes|failed_rolled_back|unresolved|none",
+    "attempt_state": "installed|installed_unverified|failed_no_changes|failed_rolled_back|unresolved|none",
     "attempt_phase": "download|verify|extract|install|post_verify|none",
     "tfrc": "present|absent"
   },
@@ -34,10 +34,12 @@
       "arch": "x86_64",
       "imp": "absent",
       "direct": "no",
-      "user_manager": "ok"
+      "user_manager": "ok",
+      "relay": "inactive",
+      "feed": "inactive",
+      "health": "unchecked"
     },
     "existing_installation": { "imp": "present" },
-    "indeterminate": { "imp": "unknown" },
     "unsupported_account": { "account": "root" },
     "install_in_progress": { "lock": "held" }
   },
@@ -47,6 +49,7 @@
     "invalid_startup_file": "symlink|missing|not_regular|not_owned|not_writable|invalid_path",
     "preseed_missing": "1"
   },
+  "history": { "attempt_resolved": "none|no|yes" },
   "outcome": {
     "format": "1",
     "attempt": "[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}",

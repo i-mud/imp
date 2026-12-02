@@ -41,7 +41,7 @@ fixture_gate() {
     printf '%s\n' "$1" > "$HOME/entered"
     read -r signal < "$HOME/release"
     if [ "$signal" = abort ]; then
-        if [ "$1" = before_launch ] && [ "$PPID" -gt 1 ]; then kill -KILL "$PPID"; fi
+        case $1 in before_launch | post_verify) [ "$PPID" -gt 1 ] && kill -KILL "$PPID" ;; esac
         exit 1
     fi
 }
@@ -79,12 +79,16 @@ case $operation in
         case $1 in
             --property=UnitPath) echo "$units.control $units /etc/systemd/user" ;;
             *)
-                loaded=not-found active=inactive enabled=
-                [ ! -f "$units/$1" ] || loaded=loaded
+                loaded=not-found active=inactive enabled= fragment=
+                if [ -f "$units/$1" ]; then loaded=loaded fragment=$units/$1; fi
                 [ ! -f "$state/$1.enabled" ] || enabled=enabled
                 [ ! -f "$state/$1.active" ] || active=active
                 case $2 in
                     --property=ActiveState) printf '%s\n' "$active" ;;
+                    --property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths)
+                        if [ "$loaded" = loaded ]; then enabled=${enabled:-disabled}; fi
+                        printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\nFragmentPath=%s\nDropInPaths=\n' \
+                            "$loaded" "$active" "$enabled" "$fragment" ;;
                     *) printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\n' "$loaded" "$active" "$enabled" ;;
                 esac
                 ;;
@@ -239,10 +243,23 @@ def select_home(remote, label, archive, *, gate=None):
 
 
 def installed(attempt):
-    assert attempt["state"] == "installed", attempt
-    assert attempt["hook"] == "inserted", attempt
-    for proof in ("installed", "verified", "servicesActive", "healthConfirmed"):
-        assert attempt[proof] is True, attempt
+    for key, value in {
+        "state": "installed", "reportQuality": "ok", "transaction": "completed",
+        "mutation": "started", "rollback": "not_needed", "capture": "inserted",
+        "historicalVerification": "yes", "services": "active", "health": "ok",
+        "historyBinding": "matches_candidate", "manuallyResolved": False,
+    }.items():
+        assert attempt[key] == value, attempt
+
+
+def incomplete(attempt, phase):
+    assert attempt["id"] and attempt["state"] == "unresolved", attempt
+    assert attempt["phase"] == phase, attempt
+    assert attempt["manuallyResolved"] is False, attempt
+    assert attempt["currentVerification"] == "not_verified", attempt
+    for key in ("reportQuality", "transaction", "mutation", "rollback", "capture",
+                "historicalVerification", "services", "health"):
+        assert attempt[key] == "unknown", attempt
 
 
 def linux(harness, root, archive):
@@ -307,9 +324,16 @@ def cancelled(harness, root, archive, login, port, remote, alive):
                 assert exited(), "SSH client survived a stopped handshake"
     alive()
     print("OpenSSH setup: stopped during SSH authentication handshake", flush=True)
-    for phase in ("before_admission", "before_launch", "download", "install", "post_verify"):
-        home = select_home(remote, f"cancel-{phase}", archive, gate=phase)
-        with setup(harness, root, login, port, f"cancel-{phase}", startup=f"{home}/startup.tf") as (
+    for case, phase, signal in (
+        ("before_admission", "before_admission", "abort"),
+        ("before_launch", "before_launch", "abort"),
+        ("download", "download", "release"),
+        ("install", "install", "release"),
+        ("post_verify", "post_verify", "release"),
+        ("interrupted_post_verify", "post_verify", "abort"),
+    ):
+        home = select_home(remote, f"cancel-{case}", archive, gate=phase)
+        with setup(harness, root, login, port, f"cancel-{case}", startup=f"{home}/startup.tf") as (
             pid, control, outcome,
         ):
             with CHECK["retained_client"](pid) as exited:
@@ -320,42 +344,54 @@ def cancelled(harness, root, archive, login, port, remote, alive):
                 assert exited(), f"SSH client survived stop at {phase}"
         alive()
         if phase != "before_admission":
-            held = try_setup(harness, root, login, port, f"held-{phase}", expected="server")
-            assert held["report"]["verdict"] == "install_in_progress", held
-            assert held["report"]["lastAttempt"]["state"] == "running", held
-            if phase != "before_launch":
-                assert held["report"]["lastAttempt"]["phase"] == phase, held
-        signal = "abort" if phase in ("before_admission", "before_launch") else "release"
+            held = try_setup(harness, root, login, port, f"held-{case}", expected="server")["report"]
+            assert held["verdict"] == "install_in_progress" and held["lock"] == "held", held
+            incomplete(held["lastAttempt"], None if phase == "before_launch" else phase)
+            attempt_id = held["lastAttempt"]["id"]
         remote("timeout", "10", "sh", "-ec", 'printf "%s\n" "$2" > "$1/release"',
                "imp-fixture", home, signal)
-        if phase == "before_admission":
-            # The fixture prevents an admitted install on a previously buffered stdin after disconnect.
-            remote("test", "!", "-e", f"{home}/.local/state/imp-install.lock")
-            remote("test", "!", "-e", f"{home}/.imp-provision/attempts")
-        else:
+        if phase != "before_admission":
             # The lock was positively observed held. Its next acquisition is a completion barrier.
             remote("flock", "-w", "40", f"{home}/.local/state/imp-install.lock", "/bin/true", timeout=45)
-            result = try_setup(harness, root, login, port, f"reconcile-{phase}", expected="server")
-            report = result["report"]
-            if phase == "before_launch":
-                assert report["verdict"] == "needs_recovery", report
-                assert report["lastAttempt"]["state"] == "unresolved", report
+        report = try_setup(harness, root, login, port, f"reconcile-{case}", expected="server")["report"]
+        attempt = report["lastAttempt"]
+        installation = report["installation"]
+        if phase == "before_admission":
+            assert report["verdict"] == "eligible" and report["lock"] == "absent", report
+            assert attempt is None and installation["state"] == "absent", report
+            continue
+        assert report["lock"] == "free" and attempt["id"] == attempt_id, report
+        if signal == "abort":
+            assert report["verdict"] == "needs_recovery", report
+            incomplete(attempt, None if phase == "before_launch" else phase)
+            if phase == "post_verify":
+                # The installer report and active installation alone do not prove a completed attempt.
+                remote("test", "-f", f"{home}/.imp-provision/attempts/{attempt_id}/report")
+                assert installation["state"] == "present", report
             else:
-                assert report["verdict"] == "existing_installation", report
-                attempt = report["lastAttempt"]
-                installation = report["installation"]
-                assert attempt["state"] == "installed" and attempt["verified"], report
-                assert installation["relay"] == installation["feed"] == "active", report
-                assert installation["health"] == "ok", report
-                # The read-only probe exposes the disposition, not historical report details.
-                outcome_file = f"{home}/.imp-provision/attempts/{attempt['id']}/outcome"
-                record = dict(line.split("=", 1) for line in remote("cat", outcome_file).splitlines())
-                for key, value in {
-                    "disposition": "installed", "transaction": "completed", "capture": "inserted",
-                    "verified": "yes", "services": "active", "health": "ok",
-                }.items():
-                    assert record[key] == value, record
-        print(f"OpenSSH setup: stopped at {phase} and checked remote evidence", flush=True)
+                assert installation["state"] == "absent", report
+            refused = try_setup(harness, root, login, port, f"retry-{case}",
+                                startup=f"{home}/startup.tf", expected="refused")["report"]
+            assert refused["verdict"] == "needs_recovery", refused
+            rejected_attempt = refused["lastAttempt"]
+            assert rejected_attempt["id"] == attempt_id and rejected_attempt["state"] == "unresolved", refused
+        else:
+            assert report["verdict"] == "existing_installation", report
+            installed(attempt)
+            assert attempt["currentVerification"] == "not_verified", attempt
+            assert attempt["discrepancy"] == "none", attempt
+            assert installation["state"] == "present", report
+            assert installation["direct"] == "no", report
+            assert installation["version"] == report["expectedVersion"], report
+            assert installation["relay"] == installation["feed"] == "active", report
+            assert installation["health"] == "ok", report
+            if phase == "post_verify":
+                remote("rm", f"{home}/.fixture-units/imp-feed.service.active")
+                drift = try_setup(harness, root, login, port, "reconcile-inactive-feed",
+                                  expected="server")["report"]
+                assert drift["installation"]["feed"] == "inactive", drift
+                assert drift["lastAttempt"] == attempt, drift
+        print(f"OpenSSH setup: stopped at {case} and reconciled native evidence", flush=True)
 
 
 def windows(harness, root):

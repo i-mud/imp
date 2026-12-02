@@ -2,3 +2,4 @@ apps/desktop/src-tauri/tests/fixtures/structured-managed.json text eol=lf
 tests/fixtures/provision-records/*.txt text eol=lf
 deploy/host-readiness.sh text eol=lf
 deploy/provision*.sh text eol=lf
+deploy/systemd/imp-gateway.service text eol=lf

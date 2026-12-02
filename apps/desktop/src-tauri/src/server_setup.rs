@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::managed_check::{ActiveCheck, CheckResult, ManagedCheck, RetirementEvidence};
 use crate::server_artifact::binding;
 use crate::tunnel_config::ManagedDestination;
-use records::Operation;
 pub(crate) use records::SetupOutcome;
+use records::{Operation, StartupRefusal};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,11 +140,17 @@ fn run_operation(
             let startup = match (operation, startup_file.as_deref()) {
                 (Operation::Probe, _) => "",
                 (Operation::Install, Some(file))
-                    if !file.is_empty() && file.len() <= 4095 && !file.contains('\0') =>
+                    if file.len() <= 1024
+                        && (file.starts_with('/') || file.starts_with("~/"))
+                        && !file.chars().any(char::is_control) =>
                 {
                     file
                 }
-                (Operation::Install, _) => return Ok(SetupOutcome::InvalidStartupFile),
+                (Operation::Install, _) => {
+                    return Ok(SetupOutcome::InvalidStartupFile {
+                        reason: StartupRefusal::InvalidPath,
+                    });
+                }
             };
             run(destination, deadline, cancelled, startup)
         })
@@ -265,8 +271,15 @@ mod tests {
                 Some("valid".into()),
             ),
             (2, alias(), None),
-            (3, alias(), Some("a\0b".into())),
-            (4, alias(), Some("x".repeat(4096))),
+            (3, alias(), Some("".into())),
+            (4, alias(), Some("a/relative/path".into())),
+            (5, alias(), Some("~user/path".into())),
+            (6, alias(), Some("/a\0b".into())),
+            (7, alias(), Some("/a\tb".into())),
+            (8, alias(), Some("/a\n".into())),
+            (9, alias(), Some("/a\u{7f}b".into())),
+            (10, alias(), Some("~/a\u{85}b".into())),
+            (11, alias(), Some(format!("/{}", "é".repeat(512)))),
         ] {
             let result = run_operation(
                 check.admit(id).unwrap(),
@@ -284,8 +297,38 @@ mod tests {
                     }
                 ));
             } else {
-                assert!(matches!(result, SetupOutcome::InvalidStartupFile));
+                assert!(matches!(
+                    result,
+                    SetupOutcome::InvalidStartupFile {
+                        reason: StartupRefusal::InvalidPath
+                    }
+                ));
             }
+        }
+    }
+
+    #[test]
+    fn valid_startup_reaches_process_unchanged() {
+        let check = Arc::new(ManagedCheck::default());
+        for (index, startup) in [
+            format!("/{}x", "é".repeat(511)),
+            "~/tf ' $(touch unexpected); `echo shell` \\ café".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = run_operation(
+                check.admit(index as u64 + 1).unwrap(),
+                alias(),
+                deadline(Operation::Install),
+                Operation::Install,
+                Some(startup.clone()),
+                |_, _, _, supplied| {
+                    assert_eq!(supplied, startup);
+                    Ok(SetupOutcome::InvalidResponse)
+                },
+            );
+            assert!(matches!(result, SetupOutcome::InvalidResponse));
         }
     }
 }

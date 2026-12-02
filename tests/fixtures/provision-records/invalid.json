@@ -50,9 +50,9 @@
     "to": "none"
   },
   {
-    "name": "verified outcome contradicted by final facts",
+    "name": "present footprint without version status",
     "from": "IMP1 imp_version=1.2.3",
-    "to": "IMP1 imp_version=2.3.4"
+    "to": "IMP1 imp_version=none"
   },
   {
     "name": "existing installation with absent footprint",
@@ -95,6 +95,21 @@
     "name": "installer services not started on completed fresh install",
     "from": "IMP1 r_services=active",
     "to": "IMP1 r_services=not_started"
+  },
+  {
+    "name": "completed report health was not reached",
+    "from": "IMP1 r_relay_health=unavailable",
+    "to": "IMP1 r_relay_health=not_reached"
+  },
+  {
+    "name": "completed report linger was not reached",
+    "from": "IMP1 r_linger=no",
+    "to": "IMP1 r_linger=not_reached"
+  },
+  {
+    "name": "live health without an active relay observation",
+    "from": "IMP1 relay=active",
+    "to": "IMP1 relay=inactive"
   },
   {
     "name": "outcome decision absent from grammar",

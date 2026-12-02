@@ -19,6 +19,7 @@ import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +50,17 @@ case $name in
       owner_mode=$("$REAL/$name" "$@") || exit $?
       printf '0 %s\n' "${owner_mode#* }"; exit 0
     fi ;;
-  getconf) if [ "${OLD_GLIBC-}" = yes ] && [ "$*" = GNU_LIBC_VERSION ]; then echo 'glibc 2.35'; exit 0; fi ;;
+  getconf)
+    if [ "$*" = GNU_LIBC_VERSION ]; then
+      if [ "${OLD_GLIBC-}" = yes ]; then echo 'glibc 2.35'; exit 0; fi
+      if [ -n "${FACT_RACE-}" ] && ! mkdir "$SITE/fact-sample" 2>/dev/null; then
+        case $FACT_RACE in
+          appears) mkdir -p "$HOME/.local/state/imp" ;;
+          disappears) rmdir "$HOME/.local/state/imp" ;;
+          platform) echo 'glibc 2.35'; exit 0 ;;
+        esac
+      fi
+    fi ;;
   setsid) if [ "${FAIL-}" = ambiguous_launch ]; then exit 96; fi ;;
   timeout)
     case "$*" in *./install.sh*)
@@ -65,7 +76,25 @@ case $name in
     echo 'Unexpected wait outside health convergence' >&2; exit 96 ;;
   systemctl)
     case "$*" in
-      '--user show-environment') if [ "${NO_MANAGER-}" = yes ]; then exit 1; fi ;;
+      '--user show-environment')
+        if [ "${NO_MANAGER-}" = yes ] ||
+           { [ "${FACT_RACE-}" = manager ] && ! mkdir "$SITE/manager-sample" 2>/dev/null; }; then exit 1; fi
+        if [ "${FACT_RACE-}" = refusal ] && ! mkdir "$SITE/manager-first" 2>/dev/null &&
+           ! mkdir "$SITE/manager-second" 2>/dev/null; then exit 1; fi ;;
+      '--user show imp-gateway.service --property=LoadState,ActiveState,UnitFileState')
+        if [ "${FACT_RACE-}" = direct ] && ! mkdir "$SITE/gateway-first" 2>/dev/null &&
+           ! mkdir "$SITE/gateway-second" 2>/dev/null; then
+          printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'; exit 0
+        fi ;;
+      '--user show imp-gateway.service --property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths --all')
+        gateway="$HOME/.config/systemd/user/imp-gateway.service"
+        active=inactive enabled=disabled dropins=
+        if [ -e "$IMP_TEST_UNITS/active-imp-gateway.service" ]; then active=active; fi
+        if [ -e "$IMP_TEST_UNITS/enabled-imp-gateway.service" ]; then enabled=enabled; fi
+        if [ -f "$gateway.d/override.conf" ]; then dropins=$gateway.d/override.conf; fi
+        printf 'LoadState=loaded\nActiveState=%s\nUnitFileState=%s\nFragmentPath=%s\nDropInPaths=%s\n' \
+          "$active" "$enabled" "$gateway" "$dropins"
+        exit 0 ;;
       '--user restart imp-relay.service')
         if [ "${BLOCK-}" = timeout ]; then exec event term; fi
         if [ "${BLOCK-}" = manual ]; then event; fi ;;
@@ -90,7 +119,7 @@ case $name in
       if post; then
         printf '.\n' >> "$SITE/health"
         if [ "${HEALTH-}" = failed ] ||
-           { [ "${HEALTH-}" = converges ] && [ "$(wc -l < "$SITE/health")" -lt 3 ]; }; then
+           { [ "${HEALTH-}" = converges ] && [ "$(wc -l < "$SITE/health")" -ne 3 ]; }; then
           printf 503; exit 0
         fi
       elif [ "${HEALTH-}" = converges ]; then
@@ -148,6 +177,8 @@ case $name in
             version) printf '0.0.0\n' > "$HOME/.local/share/imp/current/VERSION" ;;
             runtime) rm -- "$HOME/.local/share/imp/current/bin/imp-server" ;;
             readiness) chmod g+w "$HOME/.config" ;;
+            direct-credential) : > "$HOME/.config/imp/gateway.env" ;;
+            direct-gateway) : > "$IMP_TEST_UNITS/active-imp-gateway.service" ;;
             inactive) rm -- "$IMP_TEST_UNITS/active-imp-feed.service" ;;
           esac
         fi ;;
@@ -243,7 +274,12 @@ class Fixture:
         (self.real / "systemctl").unlink(missing_ok=True)
         executable(self.real / "systemctl", systemctl)
         executable(self.path / "event", f"#!{shutil.which('python3')}\n" + EVENT)
-        self.payload = "\n".join((DEPLOY / f).read_text() for f in (
+        self.gateway_template = (DEPLOY / "systemd/imp-gateway.service").read_text()
+        stock_gateway_check = (
+            'imp_stock_gateway_cmp() {\n  cmp -s -- "$1" - <<\'IMP_STOCK_GATEWAY_UNIT\'\n'
+            f"{self.gateway_template}IMP_STOCK_GATEWAY_UNIT\n}}\n"
+        )
+        self.payload = stock_gateway_check + "\n".join((DEPLOY / f).read_text() for f in (
             "host-readiness.sh", "provision-records.sh", "provision.sh",
         ))
         self.contract = json.loads((DEPLOY / "provision-contract.json").read_text())
@@ -299,8 +335,9 @@ class Site:
     @contextlib.contextmanager
     def command(self, op, *, startup=None, source="release", digest=None, prefix=(), **extra):
         manual = op == "manual"
-        data = b"" if manual else self.fixture.input(op, (startup or self.startup) if op == "install" else None,
-                                                     source, digest)
+        if op == "install" and startup is None:
+            startup = self.startup
+        data = b"" if manual else self.fixture.input(op, startup, source, digest)
         argv = self.manual_argv() if manual else [*prefix, "/bin/sh", "-s"]
         # A file keeps input independent of a child blocked at a test barrier.
         with tempfile.TemporaryFile() as body:
@@ -356,6 +393,15 @@ class Site:
         for path in (self.work, self.attempts, self.attempts / name):
             path.mkdir(mode=0o700, exist_ok=True)
         return self.attempts / name
+
+    def long_startup(self, size):
+        parent = self.home
+        while size - len(os.fsencode(parent)) > 200:
+            parent /= "é" * 50
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path = parent / ("x" * (size - len(os.fsencode(parent)) - 1))
+        path.write_bytes(STARTUP)
+        return path
 
     def no_attempt(self):
         assert not list(self.attempts.glob("*")), self.root.name
@@ -419,13 +465,18 @@ def matches(actual, **expected):
 def validate(contract, op, output, version, digest):
     limits = contract["limits"]
     assert len(output) <= limits["stdout_bytes"]
-    lines = [line for line in output.split(b"\n") if line.startswith(b"IMP1 ")]
-    assert all(len(line) <= limits["record_bytes"] for line in lines)
+    parts = output.split(b"\n")
+    lines = []
+    for i, line in enumerate(parts):
+        if re.match(rb"IMP1(?=[ \t\r\v\f]|$)", line):
+            assert line.startswith(b"IMP1 ") and i < len(parts) - 1
+            assert len(line) < limits["record_bytes"]  # Include the newline.
+            lines.append(line)
     assert len(lines) >= 2 and lines[0] == f"IMP1 begin={op}".encode()
     assert lines[-1] == f"IMP1 end={op}".encode()
-    assert output.endswith(b"\n")
     prefixes = {
         "facts": contract["facts"], "admission": contract["admission"],
+        "history": contract["history"],
         "outcome": {"o_" + key: pattern for key, pattern in contract["outcome"].items()},
         "report": {"r_" + key: pattern for key, pattern in contract["report"].items()},
     }
@@ -434,6 +485,17 @@ def validate(contract, op, output, version, digest):
     for line in lines[1:-1]:
         key, value = line[5:].decode("ascii").split("=", 1)
         assert re.fullmatch(grammar[key], value), (key, value)
+        if r"[0-9]{1,3}" in grammar[key] and value != "none":
+            assert value == str(int(value)) and int(value) <= 255, (key, value)
+        if op == "install" and key not in prefixes["admission"]:
+            assert records.keys() & prefixes["admission"].keys()
+        if key in prefixes["outcome"] or key in prefixes["report"]:
+            assert op == "probe" or "admitted" in records
+            assert not records.keys() & (prefixes["facts"].keys() | prefixes["history"].keys())
+            if key in prefixes["outcome"]:
+                assert not records.keys() & prefixes["report"].keys()
+            else:
+                assert prefixes["outcome"].keys() <= records.keys()
         if key in contract["repeatable"]:
             previous = records.setdefault(key, [])
             assert value not in previous, (key, value)
@@ -444,67 +506,128 @@ def validate(contract, op, output, version, digest):
     missing_facts = prefixes["facts"].keys() - records.keys() - set(contract["optional_facts"])
     assert not missing_facts, missing_facts
     present = {group: records.keys() & entries.keys() for group, entries in prefixes.items()}
+    state, verdict, lock = (records[key] for key in ("attempt_state", "verdict", "lock"))
+    assert (records["attempt_id"] == "none") == (state == "none")
+    assert state != "none" or records["attempt_phase"] == "none"
+    assert lock != "unsafe" or verdict in ("unsafe_paths", "missing_prerequisites")
+    assert (records["imp"] == "present") != (records["imp_version"] == "none")
+    assert records["relay"] == "active" or records["health"] == "unchecked"
+    missing = records.get("missing", [])
+    assert ("user_manager" in missing) == (records["user_manager"] == "unavailable")
+    matches(records, **contract["fact_verdicts"].get(verdict, {}))
+    owns_lock = bool({"admitted", "invalid_startup_file", "preseed_missing"} & present["admission"])
+    assert not owns_lock or lock == "held"
+    if verdict == "eligible":
+        assert not missing and (lock != "held" or owns_lock)
+        assert supported_platform(records)
+    if verdict == "unsupported_platform":
+        assert not supported_platform(records)
     if op == "probe":
-        assert not any(present[key] for key in ("admission", "outcome", "report"))
+        assert not present["admission"]
+        resolved = records["attempt_resolved"]
+        assert (resolved == "none") == (state == "none")
+        recovery_state = state in ("unresolved", "installed_unverified")
+        assert resolved != "yes" or recovery_state
+        assert resolved == "yes" or not recovery_state or verdict != "eligible"
+        assert present["outcome"] or state in ("none", "unresolved")
     else:
+        assert not present["history"]
         assert len(present["admission"]) == 1
         if "admitted" in records:
             assert records["attempt_id"] == records["admitted"]
-            if not present["outcome"]:
-                assert records["attempt_state"] == "unresolved" and not present["report"]
-                matches(records, verdict="needs_recovery")
-            else:
-                assert present["outcome"] == prefixes["outcome"].keys()
-                assert records["o_attempt"] == records["admitted"]
-                assert records["o_disposition"] == records["attempt_state"]
-                assert records["o_archive_sha256"] in ("none", digest)
-                assert any(all(re.fullmatch(pattern, records["o_" + key]) for key, pattern in row.items())
-                           for row in contract["outcome_rows"]), records
-                if records["o_install_exit"] == "none":
-                    stages = contract["preinstall_reasons"][records["o_reason"]]
-                    assert all(re.fullmatch(pattern, records["o_" + key]) for key, pattern in stages.items())
-                if records["attempt_state"] == "unresolved":
-                    matches(records, verdict="needs_recovery")
-                if records["o_report"] == "ok":
-                    assert present["report"] == prefixes["report"].keys()
-                    check_report(records, version)
-                else:
-                    assert not present["report"]
+            assert state not in ("unresolved", "installed_unverified") or verdict == "needs_recovery"
+            assert present["outcome"] or state == "unresolved"
         else:
             assert not present["outcome"] and not present["report"]
-            if "refused" in records:
-                assert records["refused"] == records["verdict"]
-    matches(records, **contract["fact_verdicts"].get(records["verdict"], {}))
-    if records.get("o_transaction") == "completed":
-        matches(records, health=records["o_health"])
-        if records["o_verified"] == "yes":
-            matches(records, o_stage="done", o_reason="none", o_disposition="installed",
-                    verdict="existing_installation", imp_version=version)
+            assert records.get("refused", "eligible") == verdict
+    if present["outcome"]:
+        assert present["outcome"] == prefixes["outcome"].keys()
+        assert records["o_report"] != "ok" or present["report"] == prefixes["report"].keys()
+        assert records["o_report"] == "ok" or not present["report"]
+        check_outcome(contract, records, version if op == "install" else None,
+                      digest if op == "install" else None)
+    else:
+        assert not present["report"]
+    return records
+
+
+def supported_platform(records):
+    if (records["kernel"], records["arch"]) != ("linux", "x86_64"):
+        return False
+    major, sep, minor = records["glibc"].partition(".")
+    if not sep or not (2 <= int(major) <= 2**63 - 1) or (
+        int(major) == 2 and not 36 <= int(minor) <= 2**63 - 1
+    ):
+        return False
+    major, _, minor = records["os_version"].partition(".")
+    if not major.isdigit() or (minor and not minor.isdigit()) or int(major) > 2**63 - 1:
+        return False
+    if records["os_id"] == "debian":
+        return int(major) >= 12
+    return records["os_id"] == "ubuntu" and (
+        int(major) > 24 or (int(major) == 24 and 4 <= int(minor or "0") <= 2**63 - 1)
+    )
+
+
+def check_outcome(contract, records, version, digest):
+    matches(records, o_attempt=records["attempt_id"], o_disposition=records["attempt_state"])
+    assert digest is None or records["o_archive_sha256"] in ("none", digest)
+    assert any(all(re.fullmatch(pattern, records["o_" + key]) for key, pattern in row.items())
+               for row in contract["outcome_rows"]), records
+    stage, reason, exit_code, report = (
+        records[key] for key in ("o_stage", "o_reason", "o_install_exit", "o_report")
+    )
+    if stage in ("admission", "download", "verify", "extract"):
+        assert all(re.fullmatch(pattern, records["o_" + key])
+                   for key, pattern in contract["preinstall_reasons"][reason].items())
+    elif stage == "install":
+        if reason == "installer_refused":
+            assert exit_code in ("1", "3", "76") and report == "ok"
+        elif reason == "installer_busy":
+            assert exit_code == "75" and report == "ok"
+        elif reason == "installer_timeout":
+            assert exit_code in ("124", "137") and report in ("missing", "invalid")
+        else:
+            assert reason == "installer_failed" and exit_code not in ("0", "4", "124", "137")
+            assert exit_code != "none" or report in ("missing", "invalid")
+    else:
+        if stage == "done":
+            matches(records, o_reason="none", o_verified="yes", o_disposition="installed")
         else:
             matches(records, o_stage="post_verify", o_reason="post_verify_failed",
-                    o_disposition="installed_unverified", verdict="needs_recovery")
-        if records["o_report"] != "ok":
-            matches(records, o_capture="unknown")
-    if records["attempt_id"] == "none":
-        assert records["attempt_state"] == records["attempt_phase"] == "none"
-    else:
-        assert records["attempt_state"] != "none"
-    return records
+                    o_verified="no", o_disposition="installed_unverified")
+        assert report == "ok" or records["o_capture"] == "unknown"
+    if report == "ok":
+        check_report(records, version)
 
 
 def check_report(records, version):
     matches(records, r_mode="fresh_only", r_transaction=records["o_transaction"],
             r_mutation=records["o_mutation"], r_rollback=records["o_rollback"])
+    if records["r_version"] == "unknown":
+        matches(records, r_transaction="not_completed", r_mutation="none", r_rollback="not_needed")
+    elif version is not None:
+        matches(records, r_version=version)
     if records["r_transaction"] == "completed":
         hook = records["r_hook"]
-        matches(records, r_exit="0", r_version=version, r_services="active",
+        matches(records, r_exit="0", r_mutation="started", r_rollback="not_needed", r_services="active",
                 r_startup="modified" if hook == "inserted" else "unchanged")
+        assert all(records[key] != "not_reached" for key in ("r_relay_health", "r_linger", "r_hook"))
         flagged = any(records[f"r_hook_{flag}"] == "1" for flag in ("bom", "legacy", "multiple"))
         mapped = {"inserted": "inserted", "exact": "present", "existing": "present"}
         matches(records, o_capture="review_required" if flagged else mapped.get(hook, "review_required"))
     else:
-        assert records["r_version"] == version or (records["r_version"] == "unknown" and records["r_mutation"] == "none")
-        matches(records, r_exit=records["o_install_exit"], r_services="not_reached")
+        assert records["r_exit"] not in ("0", "4")
+        matches(records, r_exit=records["o_install_exit"], r_services="not_reached",
+                r_relay_health="not_reached", r_linger="not_reached")
+        mutation, rollback, startup = (records[key] for key in ("r_mutation", "r_rollback", "r_startup"))
+        if mutation == "none":
+            assert (rollback, startup, records["r_hook"]) == ("not_needed", "unchanged", "not_reached")
+        elif rollback == "complete":
+            assert startup in ("unchanged", "restored")
+        else:
+            assert rollback in ("incomplete", "services_unconfirmed")
+            assert startup in ("unchanged", "restored", "unknown")
 
 
 def traced_install(site, *, runtime=True):
@@ -536,15 +659,16 @@ def fresh(f):
                         report="ok", capture="inserted", verified="yes", services="active", health="ok",
                         archive_sha256=f.digest)
     matches(result, r_hook="inserted", r_startup="modified", imp="present",
-            imp_version=f.version, verdict="existing_installation")
+            imp_version=f.version, verdict="existing_installation", direct="no")
     assert s.startup.read_bytes() == HOOK + STARTUP
     backup, = s.home.glob(".tfrc.imp-backup.*")
     assert backup.read_bytes() == STARTUP
     assert (attempt / "install.log").is_file() and (attempt / "runner.log").is_file()
     assert (s.current / "VERSION").read_text().strip() == f.version
+    assert (s.home / ".config/systemd/user/imp-gateway.service").read_text() == f.gateway_template
     assert not lock_held(s.lock)
     before = snapshot(s.home, mtime=True)
-    matches(s.run(), verdict="existing_installation", imp_version=f.version, attempt_state="installed")
+    matches(s.run(), verdict="existing_installation", imp_version=f.version, attempt_state="installed", direct="no")
     matches(s.run("install"), refused="existing_installation", imp_version=f.version)
     assert snapshot(s.home, mtime=True) == before
 
@@ -624,6 +748,51 @@ def refusals(f):
     s.no_attempt()
 
 
+def direct_observation(f):
+    # Give the probe a private system marker path without changing the shipped archive.
+    payload = f.payload.replace("/etc/imp", '"$SITE/system-imp"')
+    with patch.object(f, "payload", payload):
+        for kind in ("absent", "credential", "unit-file", "loaded", "active", "stock",
+                     "stock-enabled", "stock-override", "marker", "inaccessible"):
+            s = f.site("direct-" + kind)
+            system_dir = s.root / "system-imp"
+            system_dir.mkdir()
+            marker = system_dir / "direct-edge.json"
+            if kind == "credential":
+                credential = s.home / ".config/imp/gateway.env"
+                credential.parent.mkdir(parents=True)
+                os.mkfifo(credential, 0o600)  # Only metadata may be inspected.
+            if kind == "unit-file" or kind.startswith("stock"):
+                unit = s.home / ".config/systemd/user/imp-gateway.service"
+                unit.parent.mkdir(parents=True)
+                unit.write_text(f.gateway_template if kind.startswith("stock") else "# Custom gateway unit\n")
+                if kind == "stock-override":
+                    overrides = unit.with_name(unit.name + ".d")
+                    overrides.mkdir()
+                    (overrides / "override.conf").touch()
+                if kind == "stock-enabled":
+                    (s.units / "enabled-imp-gateway.service").touch()
+            if kind in ("loaded", "active"):
+                (s.units / (kind + "-imp-gateway.service")).touch()
+            if kind in ("marker", "inaccessible"):
+                marker.touch()
+            if kind == "inaccessible":
+                system_dir.chmod(0o600)
+            before = snapshot(s.home, mtime=True)
+            try:
+                direct, verdict = {
+                    "absent": ("no", "eligible"),
+                    "stock": ("no", "existing_installation"),
+                    "inaccessible": ("unknown", "indeterminate"),
+                }.get(kind, ("yes", "existing_installation"))
+                matches(s.run(), direct=direct, verdict=verdict)
+            finally:
+                if kind == "inaccessible":
+                    system_dir.chmod(0o700)
+            assert snapshot(s.home, mtime=True) == before
+            assert not s.work.exists() and not s.lock.exists()
+
+
 def paths(f):
     for kind in ("work-link", "work-mode", "work-writable", "attempts-link", "attempts-mode",
                  "lock-link", "lock-parent-link", "lock-writable"):
@@ -660,13 +829,32 @@ def paths(f):
         assert snapshot(s.home, mtime=True) == before and snapshot(target, mtime=True) == outside
 
     for name, reason in (("missing", "missing"), ("directory", "not_regular"), ("link", "symlink"),
-                         ("read-only", "not_writable"), ("unsafe-parent", "invalid_path"),
-                         ("linked-parent", "invalid_path"), ("nul", "invalid_path")):
+                         ("foreign-owner", "not_owned"), ("read-only", "not_writable"),
+                         ("unsafe-parent", "invalid_path"), ("linked-parent", "invalid_path"),
+                         ("empty", "invalid_path"), ("relative", "invalid_path"), ("nul", "invalid_path"),
+                         ("newline", "invalid_path"), ("tab", "invalid_path"), ("del", "invalid_path"),
+                         ("unicode-control", "invalid_path"), ("long", "invalid_path"),
+                         ("long-expanded", "invalid_path")):
         s = f.site("startup-" + name)
         path = s.home / "startup test"
-        if name == "nul":
+        if name == "empty":
+            path = ""
+        elif name == "relative":
+            path = s.startup.name
+        elif name == "nul":
             path = str(s.startup) + "\0"
-        if name == "directory":
+        elif name in ("newline", "tab", "del", "unicode-control"):
+            path = path.with_name(path.name + {"newline": "\n", "tab": "\t", "del": "\x7f",
+                                              "unicode-control": "\u0085"}[name])
+            path.write_bytes(STARTUP)
+        elif name in ("long", "long-expanded"):
+            path = s.long_startup(1025)
+            if name == "long-expanded":
+                path = f"~/{path.relative_to(s.home)}"
+                assert len(os.fsencode(path)) <= 1024
+        elif name == "foreign-owner":
+            path = Path("/etc/passwd")
+        elif name == "directory":
             path.mkdir()
         elif name == "link":
             path.symlink_to(s.startup)
@@ -683,9 +871,51 @@ def paths(f):
             (real / "chosen").touch()
             path.symlink_to(real)
             path /= "chosen"
-        matches(s.run("install", startup=path), invalid_startup_file=reason)
+        matches(s.run("install", startup=path), invalid_startup_file=reason, verdict="eligible", lock="held")
         s.no_attempt()
         s.no_install()
+    s = f.site("reserved-startup")
+    s.lock.parent.mkdir(parents=True)
+    s.lock.write_bytes(b"lock\n")
+    incoming = s.work / "incoming" / f.archive.name
+    s.work.mkdir(mode=0o700)
+    incoming.parent.mkdir(mode=0o700)
+    incoming.write_bytes(b"preseed\n")
+    backup = s.home / "startup.imp-backup.12345678"
+    backup.write_bytes(STARTUP)
+    link = s.home / "incoming-link"
+    link.symlink_to(incoming.parent)
+    before = snapshot(s.home, mtime=True)
+    for path in (s.lock, incoming, backup, link / incoming.name,
+                 f"{incoming.parent}/./{incoming.name}", f"{s.home}//.local/state/imp-install.lock"):
+        matches(s.run("install", startup=path), invalid_startup_file="invalid_path")
+    assert snapshot(s.home, mtime=True) == before
+    for protected in (s.lock, incoming, backup):
+        alias = s.home / f"alias-{protected.name}"
+        alias.hardlink_to(protected)
+        before = snapshot(s.home, mtime=True)
+        matches(s.run("install", startup=alias), invalid_startup_file="invalid_path")
+        assert snapshot(s.home, mtime=True) == before
+    s.no_attempt()
+    s.no_install()
+
+    s = f.site("historical-record-startup")
+    outcome = s.attempt(s.run("install", FAIL="download"), "failed_no_changes") / "outcome"
+    before = snapshot(s.home, mtime=True)
+    matches(s.run("install", startup=outcome), invalid_startup_file="invalid_path")
+    assert snapshot(s.home, mtime=True) == before
+    s.no_install()
+
+    s = f.site("rollback-evidence-startup")
+    evidence = s.home / ".imp-install-rollback.saved"
+    evidence.mkdir(mode=0o700)
+    (evidence / "file").write_bytes(STARTUP)
+    before = snapshot(s.home, mtime=True)
+    matches(s.run("install", startup=evidence / "file"), refused="needs_recovery")
+    assert snapshot(s.home, mtime=True) == before
+    s.no_attempt()
+    s.no_install()
+
 
     for name in ("existing", "link", "linked-parent", "writable-parent"):
         s = f.site("report-" + name)
@@ -711,7 +941,7 @@ def paths(f):
 
 def capture(f):
     s = f.site("literal-startup")
-    chosen = s.home / "startup '\";$(printf literal) [*] `id`"
+    chosen = s.home / "startup '\";$(printf literal) [*] `id` café \\"
     chosen.write_bytes(STARTUP)
     s.attempt(s.run("install", startup=f"~/{chosen.name}"), "installed", capture="inserted")
     assert s.startup.read_bytes() == STARTUP and chosen.read_bytes() == HOOK + STARTUP
@@ -719,6 +949,12 @@ def capture(f):
     assert backup.read_bytes() == STARTUP
     assert set(p.name for p in s.home.iterdir()) == {chosen.name, backup.name, ".tfrc", ".config", ".local",
                                                    ".imp-provision"}
+
+    s = f.site("boundary-startup")
+    chosen = s.long_startup(1024)
+    s.attempt(s.run("install", startup=f"~/{chosen.relative_to(s.home)}"), "installed", capture="inserted")
+    assert s.startup.read_bytes() == STARTUP and chosen.read_bytes() == HOOK + STARTUP
+
     for label, content, hook, flag in (
         ("exact", HOOK + STARTUP, "exact", None),
         ("existing", b"  " + HOOK + STARTUP, "existing", None),
@@ -736,6 +972,7 @@ def capture(f):
         state = "present" if label in ("exact", "existing") else "review_required"
         s.attempt(result, "installed", capture=state, verified="yes")
         matches(result, r_hook=hook, r_startup="unchanged", **({flag: "1"} if flag else {}))
+        matches(s.run(), attempt_state="installed", o_capture=state, r_hook=hook)
         assert s.startup.read_bytes() == content and not list(s.home.glob("*.imp-backup.*"))
 
 
@@ -783,7 +1020,7 @@ def races(f):
     assert s.run()["verdict"] == "eligible"
     with s.barrier("download") as (process, unblock, *_):
         assert lock_held(s.lock)
-        matches(s.run(), lock="held", verdict="install_in_progress", attempt_state="running")
+        matches(s.run(), lock="held", verdict="install_in_progress", attempt_state="unresolved")
         run = s.manual()
         assert run.returncode == 75, run.stdout
         # Older installer releases ignored fd 8; model the footprint they could leave.
@@ -862,16 +1099,20 @@ def verification(f):
         attempt = s.attempt(result, "installed", transaction="completed", report=report,
                             install_exit=exit_code, capture=hook, verified="yes")
         assert s.startup.read_bytes() == HOOK + STARTUP
+        matches(s.run(), attempt_state="installed", o_report=report, o_capture=hook)
         if failure == "report_dir":
             assert (attempt / "report").is_dir() and not list((attempt / "report").iterdir())
         if failure in ("report_visible", "report_unconfirmed"):
             assert (s.root / "report-visible").is_file()
             matches(parse_file(attempt / "report"), transaction="completed", exit="0")
 
-    for problem in ("version", "runtime", "readiness", "inactive", "failed", "converges"):
+    for problem in ("version", "runtime", "readiness", "direct-credential", "direct-gateway",
+                    "inactive", "failed", "converges"):
         s = f.site("post-" + problem)
         result = s.run("install", POST=problem, HEALTH=problem)
-        if problem in ("version", "runtime", "readiness"):
+        if problem in ("direct-credential", "direct-gateway"):
+            matches(result, direct="yes")
+        if problem in ("version", "runtime", "readiness", "direct-credential", "direct-gateway"):
             attempt = s.attempt(result, "installed_unverified", transaction="completed",
                                 verified="no", reason="post_verify_failed", stage="post_verify")
             assert (attempt / f.archive.name).is_file() and (attempt / f.bundle.name).is_dir()
@@ -880,9 +1121,9 @@ def verification(f):
             s.attempt(result, "installed", transaction="completed", verified="yes",
                       services="inactive" if problem == "inactive" else "active",
                       health="failed" if problem == "failed" else "ok")
-            assert (s.root / "health").read_text().count("\n") == (3 if problem == "converges" else 5)
+            assert (s.root / "health").read_text().count("\n") == (4 if problem == "converges" else 6)
         if problem == "converges":
-            matches(result, r_relay_health="unavailable")
+            matches(result, r_relay_health="unavailable", o_health="ok", health="failed")
 
     for failure in ("outcome_dir", "outcome_dir_sync"):
         s = f.site(failure)
@@ -903,9 +1144,11 @@ def interrupted(f):
         s = f.site("killed-" + phase)
         with s.barrier(phase) as (process, _, _, _, group, session):
             assert group == session and lock_held(s.lock)
-            running = s.run()
-            matches(running, attempt_state="running", attempt_phase=phase, verdict="install_in_progress")
-            attempt = s.attempts / running["attempt_id"]
+            observed = s.run()
+            matches(observed, lock="held", attempt_state="unresolved", attempt_phase=phase,
+                    attempt_resolved="no", verdict="install_in_progress")
+            assert "o_attempt" not in observed and "r_version" not in observed
+            attempt = s.attempts / observed["attempt_id"]
             killed(session)
             result = s.records("install", process)
         matches(result, attempt_state="unresolved", attempt_phase=phase, verdict="needs_recovery")
@@ -913,10 +1156,12 @@ def interrupted(f):
         subprocess.run(["flock", "-w", str(GUARD), str(s.lock), "true"], env=s.env, check=True, timeout=GUARD)
         assert not (attempt / "outcome").exists()
         s.no_install()
-        matches(s.run(), attempt_state="unresolved", attempt_phase=phase, verdict="needs_recovery", imp="absent")
+        matches(s.run(), attempt_state="unresolved", attempt_phase=phase, attempt_resolved="no",
+                verdict="needs_recovery", imp="absent")
         matches(s.run("install"), refused="needs_recovery")
         # Only the operator's reviewed marker, not absence of a footprint, releases the gate.
         (attempt / "resolved").touch(mode=0o600)
+        matches(s.run(), attempt_state="unresolved", attempt_resolved="yes", verdict="eligible")
         before = snapshot(attempt, mtime=True)
         s.attempt(s.run("install"), "installed", verified="yes")
         assert snapshot(attempt, mtime=True) == before
@@ -943,20 +1188,64 @@ def interrupted(f):
     matches(s.run("install"), refused="needs_recovery")
 
 
+def fact_coherence(f):
+    for race, expected in (
+        ("appears", {"imp": "present", "imp_version": "invalid"}),
+        ("disappears", {"imp": "absent", "imp_version": "none"}),
+        ("platform", {"glibc": "2.35"}),
+        ("direct", {"imp": "absent", "direct": "yes"}),
+        ("manager", {"user_manager": "unavailable", "missing": ["user_manager"]}),
+    ):
+        s = f.site("fact-race-" + race)
+        if race == "disappears":
+            (s.home / ".local/state/imp").mkdir(parents=True)
+        matches(s.run(FACT_RACE=race), verdict="indeterminate", **expected)
+        s.no_attempt()
+
+    s = f.site("fact-race-refusal")
+    result = s.run("install", source="preseeded", FACT_RACE="refusal")
+    matches(result, refused="indeterminate", verdict="indeterminate", user_manager="unavailable")
+    assert "preseed_missing" not in result
+    s.no_attempt()
+
+
 def corrupt_records(f):
     corpus = ROOT / "tests/fixtures/provision-records"
-    good = (corpus / "valid-install.txt").read_text()
     binding = ("1.2.3", "a" * 64)
-    validate(f.contract, "install", good.encode(), *binding)
-    for case in json.loads((corpus / "invalid.json").read_text()):
-        changed = good.replace(case["from"], case["to"], 1)
-        assert changed != good, case["name"]
-        try:
-            validate(f.contract, "install", changed.encode(), *binding)
-        except (AssertionError, KeyError, ValueError):
-            pass
-        else:
-            raise AssertionError(f"accepted malformed wire fixture: {case['name']}")
+    for op, good_name, bad_name in (
+        ("install", "valid-install.txt", "invalid.json"),
+        ("probe", "valid-history.txt", "invalid-history.json"),
+        ("probe", "valid-probe.txt", "invalid-probe.json"),
+        ("install", "valid-incomplete-rollback.txt", "invalid-incomplete-rollback.json"),
+    ):
+        good = (corpus / good_name).read_text()
+        valid = validate(f.contract, op, good.encode(), *binding)
+
+        def check_disk(wire, site, expected_report):
+            saved = site.saved(valid["attempt_id"])
+            for kind, prefix in (("report", "IMP1 r_"), ("outcome", "IMP1 o_")):
+                (saved / kind).write_text("".join(
+                    line.removeprefix(prefix) + "\n"
+                    for line in wire.splitlines() if line.startswith(prefix)
+                ))
+            result = site.run()
+            matches(result, attempt_state="unresolved", verdict="needs_recovery")
+            assert ("r_format" in result) == expected_report
+
+        check_rollback = good_name == "valid-incomplete-rollback.txt"
+        if check_rollback:
+            check_disk(good, f.site("valid-disk-rollback"), True)
+        for i, case in enumerate(json.loads((corpus / bad_name).read_text())):
+            assert good.count(case["from"]) == 1, case["name"]
+            changed = good.replace(case["from"], case["to"], 1)
+            try:
+                validate(f.contract, op, changed.encode(), *binding)
+            except (AssertionError, KeyError, ValueError):
+                pass
+            else:
+                raise AssertionError(f"accepted malformed wire fixture: {case['name']}")
+            if check_rollback:
+                check_disk(changed, f.site(f"invalid-disk-rollback-{i}"), False)
 
     baseline = f.site("outcome-baseline")
     result = baseline.run("install", FAIL="download")
@@ -985,8 +1274,78 @@ def corrupt_records(f):
         assert snapshot(s.home, mtime=True) == before
 
 
+def history(f):
+    s = f.site("history-uninstall")
+    result = s.run("install")
+    attempt = s.attempt(result, "installed")
+    evidence = {key: value for key, value in result.items() if key.startswith(("o_", "r_"))}
+    before = snapshot(s.home, mtime=True)
+    matches(s.run(), attempt_resolved="no", verdict="existing_installation", **evidence)
+    assert snapshot(s.home, mtime=True) == before
+
+    # A previous archive/version is evidence about its attempt, not today's candidate or health.
+    older = f.site("history-prior-release")
+    older.existing(f.version)
+    saved = older.saved()
+    old_version = "0.0.0" if f.version != "0.0.0" else "0.0.1"
+    other_digest = "0" * 64 if f.digest != "0" * 64 else "1" * 64
+    (saved / "outcome").write_text((attempt / "outcome").read_text().replace(
+        result["admitted"], ATTEMPT_ID).replace(f.digest, other_digest))
+    report = saved / "report"
+    old_report = (attempt / "report").read_text().replace(f"version={f.version}\n", f"version={old_version}\n")
+    report.write_text(old_report)
+    matches(older.run(), verdict="existing_installation", imp_version=f.version, health="unchecked",
+            attempt_id=ATTEMPT_ID, attempt_resolved="no", o_verified="yes", o_health="ok",
+            o_archive_sha256=other_digest, r_version=old_version)
+    for bad_report in (None, old_report.replace("exit=0\n", "exit=1\n")):
+        report.unlink(missing_ok=True)
+        if bad_report is not None:
+            report.write_text(bad_report)
+        probe = older.run()
+        matches(probe, attempt_id=ATTEMPT_ID, attempt_state="unresolved", verdict="needs_recovery")
+        assert "o_attempt" not in probe and "r_version" not in probe
+
+    # Perform the operator cleanup under the fixture's unit manager; retain provisioning history.
+    units = ("imp-relay.service", "imp-feed.service")
+    for action in ("stop", "disable"):
+        subprocess.run(["systemctl", "--user", action, *units], env=s.env, check=True, timeout=GUARD)
+    for path in (".local/share/imp", ".local/state/imp", ".local/bin", ".config/imp", ".config/systemd/user"):
+        shutil.rmtree(s.home / path)
+    backup, = s.home.glob(".tfrc.imp-backup.*")
+    s.startup.write_bytes(backup.read_bytes())
+    s.no_install()
+    before = snapshot(s.home, mtime=True)
+    matches(s.run(), imp="absent", relay="inactive", feed="inactive", health="unchecked",
+            verdict="eligible", attempt_resolved="no", **evidence)
+    assert snapshot(s.home, mtime=True) == before
+    retained = snapshot(attempt, mtime=True)
+    s.attempt(s.run("install"), "installed")
+    assert snapshot(attempt, mtime=True) == retained
+
+    s = f.site("history-unrelated-lock")
+    saved = s.saved()
+    (saved / "phase").write_text("install\n")
+    s.lock.parent.mkdir(parents=True)
+    s.lock.touch(mode=0o600)
+    before = snapshot(s.home, mtime=True)
+    with s.lock.open("rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        matches(s.run(), lock="held", verdict="install_in_progress", attempt_id=ATTEMPT_ID,
+                attempt_state="unresolved", attempt_phase="install", attempt_resolved="no")
+    matches(s.run(), lock="free", verdict="needs_recovery", attempt_id=ATTEMPT_ID,
+            attempt_state="unresolved", attempt_resolved="no")
+    assert snapshot(s.home, mtime=True) == before
+    resolved = saved / "resolved"
+    resolved.symlink_to(s.startup)
+    matches(s.run(), verdict="needs_recovery", attempt_resolved="no")
+    resolved.unlink()
+    resolved.touch(mode=0o600)
+    matches(s.run(), verdict="eligible", attempt_state="unresolved", attempt_resolved="yes")
+
+
 CASES = {case.__name__: case for case in (
-    fresh, refusals, paths, capture, acquisition, races, rollbacks, verification, interrupted, corrupt_records,
+    fresh, refusals, direct_observation, paths, capture, acquisition, races, rollbacks, verification, interrupted,
+    fact_coherence, corrupt_records, history,
 )}
 
 

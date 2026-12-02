@@ -24,7 +24,8 @@ imp_confirm_file() {
 # Scan every attempt, not only the most recent. An older unresolved attempt
 # still blocks admission even if a newer record says no changes were made.
 imp_scan_attempts() {
-  attempt_id=none attempt_state=none attempt_phase=none recovery=0 unsafe_attempts=0
+  attempt_id=none attempt_state=none attempt_phase=none attempt_resolved=none attempt_evidence=
+  recovery=0 unsafe_attempts=0
   attempts=$IMP_PROVISION_DIR/attempts
   if ! imp_path_ok optional-workdir "$IMP_PROVISION_DIR" || ! imp_path_ok optional-workdir "$attempts"; then
     unsafe_attempts=1
@@ -38,8 +39,10 @@ imp_scan_attempts() {
       unsafe_attempts=1
       continue
     fi
-    historical_state=unresolved
+    # The common lock does not identify which attempt (if any) owns it.
+    historical_state=unresolved historical_outcome=invalid
     if imp_read_outcome "$historical/outcome" "$historical_id"; then
+      historical_outcome=valid
       historical_state=$o_disposition
       case $1:$historical_state in
         locked:failed_no_changes | locked:failed_rolled_back)
@@ -47,25 +50,32 @@ imp_scan_attempts() {
             { [ "$o_report" = ok ] && ! imp_confirm_file "$historical/report"; } ||
             ! imp_read_outcome "$historical/outcome" "$historical_id"; then
             historical_state=unresolved
+            historical_outcome=invalid
           fi
           ;;
       esac
-    elif [ "$1:$fact_lock" = observed:held ] && [ ! -e "$historical/outcome" ] && [ ! -L "$historical/outcome" ]; then
-      historical_state=running
     fi
-    historical_blocks=0
+    historical_resolved=no historical_blocks=0
     case $historical_state in
       unresolved | installed_unverified)
-        if [ -L "$historical/resolved" ] || [ ! -f "$historical/resolved" ] ||
-          ! imp_owner_mode_ok "$historical/resolved"; then
+        if [ ! -L "$historical/resolved" ] && [ -f "$historical/resolved" ] &&
+          imp_owner_mode_ok "$historical/resolved"; then
+          historical_resolved=yes
+        else
           historical_blocks=1
         fi
         ;;
-      running) historical_blocks=1 ;;
     esac
     if [ "$historical_blocks" = 1 ] || [ "$recovery" = 0 ]; then
       attempt_id=$historical_id attempt_state=$historical_state
       attempt_phase=$(imp_attempt_phase "$historical")
+      attempt_resolved=$historical_resolved
+      if [ "$IMP_OP" = probe ]; then
+        attempt_evidence=
+        if [ "$historical_outcome" = valid ]; then
+          attempt_evidence=$(imp_attempt_evidence)
+        fi
+      fi
     fi
     if [ "$historical_blocks" = 1 ]; then recovery=1; fi
   done
@@ -118,6 +128,83 @@ imp_service() {
   esac
 }
 
+# The installer ships this unit even for SSH; only a stock, inert unit is exempt.
+imp_stock_gateway_state() {
+  stock_unit=$1
+  set -- systemctl --user show imp-gateway.service \
+    --property=LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths --all
+  if command -v timeout >/dev/null 2>&1; then set -- timeout --kill-after=1 2 "$@"; fi
+  stock_properties=$("$@" 2>/dev/null) || { echo unknown; return; }
+  stock_load= stock_active= stock_file=unset stock_fragment=unset stock_dropins=unset
+  stock_fields=0
+  while IFS= read -r stock_property; do
+    stock_fields=$((stock_fields + 1))
+    case $stock_property in
+      LoadState=stub | LoadState=loaded | LoadState=not-found | LoadState=bad-setting | LoadState=error | LoadState=merged | LoadState=masked)
+        stock_load=${stock_property#*=} ;;
+      ActiveState=active | ActiveState=reloading | ActiveState=inactive | ActiveState=failed | ActiveState=activating | ActiveState=deactivating | ActiveState=maintenance | ActiveState=refreshing)
+        stock_active=${stock_property#*=} ;;
+      UnitFileState= | UnitFileState=enabled | UnitFileState=enabled-runtime | UnitFileState=linked | UnitFileState=linked-runtime | UnitFileState=alias | UnitFileState=masked | UnitFileState=masked-runtime | UnitFileState=static | UnitFileState=disabled | UnitFileState=indirect | UnitFileState=generated | UnitFileState=transient | UnitFileState=bad)
+        stock_file=${stock_property#*=} ;;
+      FragmentPath=*) stock_fragment=${stock_property#*=} ;;
+      DropInPaths=*) stock_dropins=${stock_property#*=} ;;
+      *) echo unknown; return ;;
+    esac
+  done <<EOF
+$stock_properties
+EOF
+  if [ "$stock_fields" -ne 5 ] || [ -z "$stock_load" ] || [ -z "$stock_active" ] || [ "$stock_file" = unset ] ||
+    [ "$stock_fragment" = unset ] || [ "$stock_dropins" = unset ]; then
+    echo unknown
+    return
+  fi
+  case $stock_load:$stock_active:$stock_file:$stock_fragment:$stock_dropins in
+    not-found:inactive::: | loaded:inactive:disabled:"$stock_unit":) echo no ;;
+    loaded:inactive:disabled::) echo unknown ;;
+    *) echo yes ;;
+  esac
+}
+
+# Direct-related local state, not evidence that a public endpoint works.
+imp_direct_state() {
+  direct_if_unit_absent=no
+  for direct_path in "$HOME/.config/imp/gateway.env" \
+    "$HOME/.config/systemd/user/default.target.wants/imp-gateway.service"; do
+    imp__entry_state "$direct_path"
+    case $imp__entry in
+      present) echo yes; return ;;
+      unknown) direct_if_unit_absent=unknown ;;
+    esac
+  done
+  imp__direct_entry
+  case $imp__entry in
+    present) echo yes; return ;;
+    unknown) direct_if_unit_absent=unknown ;;
+  esac
+  direct_gateway_unit=$HOME/.config/systemd/user/imp-gateway.service
+  imp__entry_state "$direct_gateway_unit"
+  case $imp__entry in
+    present)
+      if [ -L "$direct_gateway_unit" ] || [ ! -f "$direct_gateway_unit" ]; then echo yes; return; fi
+      imp_stock_gateway_cmp "$direct_gateway_unit" || case $? in
+        1) echo yes; return ;;
+        *) direct_if_unit_absent=unknown ;;
+      esac
+      case $(imp_stock_gateway_state "$direct_gateway_unit") in
+        no) echo "$direct_if_unit_absent" ;;
+        yes) echo yes ;;
+        *) echo unknown ;;
+      esac
+      return ;;
+    unknown) direct_if_unit_absent=unknown ;;
+  esac
+  case $(imp_fresh_unit_state imp-gateway.service) in
+    present) echo yes ;;
+    absent) echo "$direct_if_unit_absent" ;;
+    *) echo unknown ;;
+  esac
+}
+
 imp_os_value() {
   case $1 in '' | *[!a-z0-9._-]*) echo unknown ;; *)
     if [ "${#1}" -le 32 ]; then printf '%s\n' "$1"; else echo unknown; fi ;;
@@ -142,19 +229,19 @@ imp_disk_kb() (
 
 imp_facts() {
   fact_uid=$(id -u 2>/dev/null) || fact_uid=
-  if [ "$fact_uid" = 0 ]; then imp_wire account root; else imp_wire account user; fi
-  if [ "$(uname -s 2>/dev/null)" = Linux ]; then imp_wire kernel linux; else imp_wire kernel other; fi
-  if [ "$(uname -m 2>/dev/null)" = x86_64 ]; then imp_wire arch x86_64; else imp_wire arch other; fi
+  if [ "$fact_uid" = 0 ]; then fact_account=root; else fact_account=user; fi
+  if [ "$(uname -s 2>/dev/null)" = Linux ]; then fact_kernel=linux; else fact_kernel=other; fi
+  if [ "$(uname -m 2>/dev/null)" = x86_64 ]; then fact_arch=x86_64; else fact_arch=other; fi
   fact_os_id=unknown fact_os_version=unknown
   if [ -r /etc/os-release ]; then
-    while IFS='=' read -r os_key os_value; do
+    while IFS='=' read -r os_key os_value || [ -n "$os_key" ]; do
       os_value=${os_value#[\"\']}
       os_value=${os_value%[\"\']}
       case $os_key in ID) fact_os_id=$os_value ;; VERSION_ID) fact_os_version=$os_value ;; esac
     done < /etc/os-release
   fi
-  imp_wire os_id "$(imp_os_value "$fact_os_id")"
-  imp_wire os_version "$(imp_os_value "$fact_os_version")"
+  fact_os_id=$(imp_os_value "$fact_os_id")
+  fact_os_version=$(imp_os_value "$fact_os_version")
   fact_glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || fact_glibc=
   case $fact_glibc in
     'glibc '*) fact_glibc=${fact_glibc#glibc } ;;
@@ -166,54 +253,75 @@ imp_facts() {
     *) fact_glibc=unknown ;;
   esac
   if [ "${#fact_glibc}" -gt 32 ]; then fact_glibc=unknown; fi
-  imp_wire glibc "$fact_glibc"
-  for fact_tool in $IMP_EVALUATION_TOOLS $IMP_INSTALL_TOOLS; do
-    command -v "$fact_tool" >/dev/null 2>&1 || imp_wire missing "$fact_tool"
-  done
+  imp__missing_tools "$IMP_EVALUATION_TOOLS $IMP_INSTALL_TOOLS" || :
+  fact_missing=$imp__missing
   fact_manager=unknown
   if command -v systemctl >/dev/null 2>&1; then
     if systemctl --user show-environment >/dev/null 2>&1; then
       fact_manager=ok
     else
       fact_manager=unavailable
-      imp_wire missing user_manager
     fi
   fi
-  imp_wire user_manager "$fact_manager"
   fact_linger=unknown
   if command -v loginctl >/dev/null 2>&1 && [ -n "$fact_uid" ]; then
     fact_linger=$(loginctl show-user "$fact_uid" -p Linger --value 2>/dev/null) || fact_linger=unknown
   fi
   case $fact_linger in yes | no) ;; *) fact_linger=unknown ;; esac
-  imp_wire linger "$fact_linger"
-  imp_wire disk_kb "$(imp_disk_kb)"
 
   fact_imp=unknown fact_direct=unknown fact_version=none
   if imp__missing_tools "$IMP_EVALUATION_TOOLS"; then
     imp_footprint
     fact_imp=$IMP_FOOTPRINT
-    imp__direct_entry
-    case $imp__entry in present) fact_direct=yes ;; absent) fact_direct=no ;; esac
+    fact_direct=$(imp_direct_state)
     if [ "$fact_imp" = present ]; then
       fact_version=$(imp_release_version) || fact_version=invalid
     fi
   fi
-  # These verdicts already obtained fresh evidence from the readiness helper.
+  fact_relay=$(imp_service imp-relay.service)
+  fact_feed=$(imp_service imp-feed.service)
+  # Readiness and live facts were sampled separately, even under the installer lock.
   case $verdict in
-    eligible) fact_imp=absent fact_direct=no ;;
-    existing_installation) fact_imp=present ;;
-    indeterminate) fact_imp=unknown ;;
+    eligible)
+      if [ "$fact_account:$fact_kernel:$fact_arch:$fact_imp:$fact_direct:$fact_manager:$fact_relay:$fact_feed" != \
+        user:linux:x86_64:absent:no:ok:inactive:inactive ] ||
+        ! [ "$fact_uid" -gt 0 ] 2>/dev/null || [ -n "$fact_missing" ] ||
+        ! imp_glibc_supported "$fact_glibc" ||
+        ! imp_distro_supported "$fact_os_id" "$fact_os_version"; then
+        verdict=indeterminate
+      fi ;;
+    existing_installation) if [ "$fact_imp" != present ]; then verdict=indeterminate; fi ;;
+    unsupported_account) if [ "$fact_account" != root ]; then verdict=indeterminate; fi ;;
+    unsupported_platform)
+      if [ "$fact_kernel:$fact_arch" = linux:x86_64 ] &&
+        imp_glibc_supported "$fact_glibc" && imp_distro_supported "$fact_os_id" "$fact_os_version"; then
+        verdict=indeterminate
+      fi ;;
   esac
-  if [ "$fact_imp" != present ]; then fact_version=none; fi
+  if [ "$#" -gt 0 ]; then
+    if [ "$1" = refused ] || [ "$verdict" != eligible ]; then
+      imp_wire refused "$verdict"
+    else
+      imp_wire "$1" "$2"
+    fi
+  fi
+  imp_wire account "$fact_account"
+  imp_wire kernel "$fact_kernel"
+  imp_wire arch "$fact_arch"
+  imp_wire os_id "$fact_os_id"
+  imp_wire os_version "$fact_os_version"
+  imp_wire glibc "$fact_glibc"
+  for fact_tool in $fact_missing; do imp_wire missing "$fact_tool"; done
+  if [ "$fact_manager" = unavailable ]; then imp_wire missing user_manager; fi
+  imp_wire user_manager "$fact_manager"
+  imp_wire linger "$fact_linger"
+  imp_wire disk_kb "$(imp_disk_kb)"
   imp_wire imp "$fact_imp"
   imp_wire imp_version "$fact_version"
   imp_wire direct "$fact_direct"
-  fact_relay=$(imp_service imp-relay.service)
   imp_wire relay "$fact_relay"
-  imp_wire feed "$(imp_service imp-feed.service)"
-  if [ -n "${fact_verified_health-}" ]; then
-    imp_wire health "$fact_verified_health"
-  elif [ "$fact_relay" = active ]; then
+  imp_wire feed "$fact_feed"
+  if [ "$fact_relay" = active ]; then
     imp_wire health "$(imp_health)"
   else
     imp_wire health unchecked
@@ -238,14 +346,36 @@ imp_observation() {
     imp_attempt_verdict
   else
     verdict=missing_prerequisites fact_lock=unsafe
-    attempt_id=none attempt_state=none attempt_phase=none
+    attempt_id=none attempt_state=none attempt_phase=none attempt_resolved=none attempt_evidence=
   fi
 }
 
 imp_refuse() {
-  imp_wire "$1" "$2"
-  imp_facts
+  imp_facts "$@"
 }
+
+imp_startup_syntax_ok() {
+  [ "${#1}" -le 1024 ] || return 1
+  case $1 in /* | '~/'*) ;; *) return 1 ;; esac
+  # LC_ALL=C counts bytes. Unicode Cc is ASCII C0/DEL plus UTF-8 C2 80–9F.
+  case $1 in
+    *[$(printf '\001-\037\177')]* | *"$(printf '\302')"[$(printf '\200-\237')]*) return 1 ;;
+  esac
+}
+
+imp_startup_unreserved() (
+  # Do not let an alias of provisioning state become installer input.
+  [ ! "$1" -ef "$IMP_INSTALL_LOCK" ] || return 1
+  [ "$(stat -c %h -- "$1")" = 1 ] || return 1
+  home=$(readlink -fn -- "$HOME" && printf .) || return 1
+  path=$(readlink -fn -- "$1" && printf .) || return 1
+  home=${home%.}
+  case ${path%.} in
+    "$home"/.imp-provision | "$home"/.imp-provision/* | \
+    "$home"/.imp-install-rollback.* | "$home"/.local/share/imp/.install-backup.* | \
+    *.imp-backup.????????) return 1 ;;
+  esac
+)
 
 imp_startup_reason() {
   case $1 in /*) ;; *) echo invalid_path; return ;; esac
@@ -340,11 +470,9 @@ imp_post_verify() {
   if . "$attempt/$bundle/host-readiness.sh" &&
     [ "$(imp_fresh_verdict_locked 8)" = existing_installation ] &&
     [ "$(imp_release_version)" = "$IMP_VERSION" ] &&
-    timeout --kill-after=2 15 "$HOME/.local/share/imp/current/bin/imp-server" runtime-check "$IMP_VERSION"; then
-    imp__direct_entry
-    if [ "$imp__entry" = absent ]; then
-      o_stage=done o_reason=none o_verified=yes o_disposition=installed
-    fi
+    timeout --kill-after=2 15 "$HOME/.local/share/imp/current/bin/imp-server" runtime-check "$IMP_VERSION" &&
+    [ "$(imp_direct_state)" = no ]; then
+    o_stage=done o_reason=none o_verified=yes o_disposition=installed
   fi
   health_try=1
   while :; do
@@ -453,19 +581,24 @@ imp_install_locked() {
   imp_scan_attempts locked
   imp_attempt_verdict
   if [ "$verdict" != eligible ]; then imp_refuse refused "$verdict"; return; fi
-  # Command substitution strips trailing newlines, so append a sentinel before
-  # decoding. Roundtrip excludes NUL (silently discarded by some shells).
+  # Preserve trailing newlines for validation. Roundtrip excludes NUL
+  # (silently discarded by some shells).
   if ! startup=$(printf '%s' "$IMP_STARTUP_B64" | base64 -d && printf .); then
     imp_refuse invalid_startup_file invalid_path
     return
   fi
   startup=${startup%.}
-  if [ "$(printf '%s' "$startup" | base64 -w 0)" != "$IMP_STARTUP_B64" ]; then
+  if [ "$(printf '%s' "$startup" | base64 -w 0)" != "$IMP_STARTUP_B64" ] ||
+    ! imp_startup_syntax_ok "$startup"; then
     imp_refuse invalid_startup_file invalid_path
     return
   fi
   case $startup in '~/'*) startup=$HOME/${startup#\~/} ;; esac
-  if ! imp_path_ok startup "$startup"; then
+  if ! imp_startup_syntax_ok "$startup"; then
+    imp_refuse invalid_startup_file invalid_path
+    return
+  fi
+  if ! imp_path_ok startup "$startup" || ! imp_startup_unreserved "$startup"; then
     imp_refuse invalid_startup_file "$(imp_startup_reason "$startup")"
     return
   fi
@@ -516,9 +649,7 @@ imp_install_locked() {
   if imp_confirm_file "$attempt/outcome" &&
     imp_read_outcome "$attempt/outcome" "$attempt_id" "$IMP_ARCHIVE_SHA256" "$IMP_VERSION"; then
     attempt_state=$o_disposition
-    if [ "$o_transaction" = completed ]; then fact_verified_health=$o_health; fi
-    imp_record_print o_ "$IMP_OUTCOME_KEYS" 'IMP1 o_'
-    if [ "$o_report" = ok ]; then imp_record_print r_ "$IMP_REPORT_KEYS" 'IMP1 r_'; fi
+    imp_attempt_evidence
   fi
   verdict=$(imp_fresh_verdict_locked 8)
   case $attempt_state in unresolved | installed_unverified) verdict=needs_recovery ;; esac
@@ -529,7 +660,6 @@ main() {
   LC_ALL=C
   export LC_ALL
   umask 077
-  fact_verified_health=
   if [ "${1-}" = runner ]; then shift; imp_runner "$@"; return; fi
   [ "$#" -eq 9 ] || return 1
   unset IMP_SCRIPT
@@ -540,7 +670,12 @@ main() {
   case $IMP_SOURCE in release | preseeded) ;; *) return 1 ;; esac
   imp_wire begin "$IMP_OP"
   case $IMP_OP in
-    probe) imp_observation; imp_facts ;;
+    probe)
+      imp_observation
+      if [ -n "$attempt_evidence" ]; then printf '%s\n' "$attempt_evidence"; fi
+      imp_wire attempt_resolved "$attempt_resolved"
+      imp_facts
+      ;;
     install) imp_install ;;
   esac
   imp_wire end "$IMP_OP"

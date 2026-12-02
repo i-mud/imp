@@ -298,13 +298,7 @@ imp_platform_supported() {
   [ "$(uname -s 2>/dev/null)" = Linux ] && [ "$(uname -m 2>/dev/null)" = x86_64 ] || return 1
   imp__glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null) || return 1
   imp__glibc=${imp__glibc#glibc }
-  imp__major=${imp__glibc%%.*}
-  imp__minor=${imp__glibc#*.}
-  imp__minor=${imp__minor%%.*}
-  case $imp__major.$imp__minor in
-    *[!0-9.]* | .* | *.) return 1 ;;
-  esac
-  [ "$imp__major" -gt 2 ] || { [ "$imp__major" -eq 2 ] && [ "$imp__minor" -ge 36 ]; } || return 1
+  imp_glibc_supported "$imp__glibc" || return 1
   imp__id=
   imp__version=
   [ -r /etc/os-release ] || return 1
@@ -316,12 +310,27 @@ imp_platform_supported() {
       VERSION_ID) imp__version=$imp__value ;;
     esac
   done < /etc/os-release
+  imp_distro_supported "$imp__id" "$imp__version"
+}
+
+imp_glibc_supported() {
+  imp__major=${1%%.*}
+  imp__minor=${1#*.}
+  imp__minor=${imp__minor%%.*}
+  case $imp__major.$imp__minor in
+    *[!0-9.]* | .* | *.) return 1 ;;
+  esac
+  [ "$imp__major" -gt 2 ] || { [ "$imp__major" -eq 2 ] && [ "$imp__minor" -ge 36 ]; }
+}
+
+imp_distro_supported() {
+  imp__version=$2
   imp__major=${imp__version%%.*}
   imp__minor=${imp__version#"$imp__major"}
   imp__minor=${imp__minor#.}
   case $imp__major in '' | *[!0-9]*) return 1 ;; esac
   case $imp__minor in *[!0-9]*) return 1 ;; esac
-  case $imp__id in
+  case $1 in
     debian) [ "$imp__major" -ge 12 ] ;;
     ubuntu) [ "$imp__major" -gt 24 ] || { [ "$imp__major" -eq 24 ] && [ "${imp__minor:-0}" -ge 4 ]; } ;;
     *) return 1 ;;

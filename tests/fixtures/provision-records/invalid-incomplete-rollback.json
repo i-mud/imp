@@ -1,0 +1,38 @@
+[
+  {
+    "name": "failed rollback claims startup remained modified",
+    "from": "IMP1 r_startup=unknown",
+    "to": "IMP1 r_startup=modified"
+  },
+  {
+    "name": "mutated install without version",
+    "from": "IMP1 r_version=1.2.3",
+    "to": "IMP1 r_version=unknown"
+  },
+  {
+    "name": "failed transaction reached services",
+    "from": "IMP1 r_services=not_reached",
+    "to": "IMP1 r_services=not_started"
+  },
+  {
+    "name": "failed transaction reached health",
+    "from": "IMP1 r_relay_health=not_reached",
+    "to": "IMP1 r_relay_health=unavailable"
+  },
+  {
+    "name": "failed transaction reached linger",
+    "from": "IMP1 r_linger=not_reached",
+    "to": "IMP1 r_linger=unknown"
+  },
+  {
+    "name": "installer failure reported as success",
+    "from": "IMP1 o_install_exit=1\n",
+    "to": "IMP1 o_install_exit=0\n"
+  },
+  { "name": "noncanonical exit status", "from": "IMP1 o_install_exit=1\n", "to": "IMP1 o_install_exit=01\n" },
+  {
+    "name": "timeout with trusted report",
+    "from": "IMP1 o_install_exit=1\n",
+    "to": "IMP1 o_install_exit=124\n"
+  }
+]

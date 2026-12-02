@@ -1,0 +1,33 @@
+[
+  { "name": "eligible with unknown libc", "from": "IMP1 glibc=2.36", "to": "IMP1 glibc=unknown" },
+  { "name": "eligible with old libc", "from": "IMP1 glibc=2.36", "to": "IMP1 glibc=2.35" },
+  { "name": "eligible with old Debian", "from": "IMP1 os_version=12", "to": "IMP1 os_version=11" },
+  {
+    "name": "eligible with unsupported distribution",
+    "from": "IMP1 os_id=debian",
+    "to": "IMP1 os_id=fedora"
+  },
+  {
+    "name": "eligible with old Ubuntu",
+    "from": "IMP1 os_id=debian\nIMP1 os_version=12",
+    "to": "IMP1 os_id=ubuntu\nIMP1 os_version=24.03"
+  },
+  { "name": "eligible with contradictory Direct", "from": "IMP1 direct=no", "to": "IMP1 direct=yes" },
+  { "name": "eligible with service footprint", "from": "IMP1 feed=inactive", "to": "IMP1 feed=active" },
+  { "name": "eligible with unknown relay state", "from": "IMP1 relay=inactive", "to": "IMP1 relay=unknown" },
+  {
+    "name": "unsupported verdict with supported platform facts",
+    "from": "IMP1 verdict=eligible",
+    "to": "IMP1 verdict=unsupported_platform"
+  },
+  {
+    "name": "eligible with missing tool",
+    "from": "IMP1 glibc=2.36",
+    "to": "IMP1 glibc=2.36\nIMP1 missing=ls"
+  },
+  {
+    "name": "eligible while another installer holds lock",
+    "from": "IMP1 lock=absent",
+    "to": "IMP1 lock=held"
+  }
+]

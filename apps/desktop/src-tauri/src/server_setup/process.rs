@@ -17,8 +17,16 @@ use crate::tunnel_config::ManagedDestination;
 const READINESS: &str = include_str!("../../../../../deploy/host-readiness.sh");
 const RECORDS: &str = include_str!("../../../../../deploy/provision-records.sh");
 const PROVISION: &str = include_str!("../../../../../deploy/provision.sh");
+const STOCK_GATEWAY_CHECK: &str = concat!(
+    "imp_stock_gateway_cmp() {\n",
+    "  cmp -s -- \"$1\" - <<'IMP_STOCK_GATEWAY_UNIT'\n",
+    include_str!("../../../../../deploy/systemd/imp-gateway.service"),
+    "IMP_STOCK_GATEWAY_UNIT\n}\n",
+);
 // Linux limits each exec argument to 32 pages (128 KiB on 4 KiB pages).
-const _: () = assert!(READINESS.len() + RECORDS.len() + PROVISION.len() + 4 <= 128 * 1024);
+const _: () = assert!(
+    READINESS.len() + RECORDS.len() + PROVISION.len() + STOCK_GATEWAY_CHECK.len() + 5 <= 128 * 1024
+);
 
 // Keep the invocation in one compound command: an EOF before `)` cannot launch it.
 const DISPATCH: &str = concat!(
@@ -69,7 +77,12 @@ fn ssh_command(
 
 fn render(operation: Operation, binding: ServerBinding, startup: &str) -> String {
     let mut script = String::with_capacity(
-        READINESS.len() + RECORDS.len() + PROVISION.len() + 512 + 4 * startup.len().div_ceil(3),
+        READINESS.len()
+            + RECORDS.len()
+            + PROVISION.len()
+            + STOCK_GATEWAY_CHECK.len()
+            + 512
+            + 4 * startup.len().div_ceil(3),
     );
     write!(
         script,
@@ -88,7 +101,7 @@ fn render(operation: Operation, binding: ServerBinding, startup: &str) -> String
     script.push_str(
         "unset IMP_SCRIPT\nIMP_SCRIPT=$(while IFS= read -r imp_line; do printf '%s\\n' \"$imp_line\"; done <<'IMP_SETUP_PAYLOAD'\n",
     );
-    for block in [READINESS, RECORDS, PROVISION] {
+    for block in [STOCK_GATEWAY_CHECK, READINESS, RECORDS, PROVISION] {
         script.push_str(block);
         if !block.ends_with('\n') {
             script.push('\n');
@@ -244,7 +257,7 @@ mod tests {
 
     #[test]
     fn adversarial_startup_changes_only_the_base64_field() {
-        let startup = "~/tf ' $(touch unexpected)\n`echo shell` \\ café\n";
+        let startup = "~/tf ' $(touch unexpected); `echo shell` \\ café";
         let script = render(Operation::Install, BINDING, startup);
         let baseline = render(Operation::Install, BINDING, "");
         let (prefix, rest) = script.split_once("IMP_STARTUP_B64='").unwrap();
