@@ -199,12 +199,16 @@
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !saving) close();
     };
+    // A held Check outlives a reload; the next page restores native admission instead.
+    const retireOnPageHide = () => {
+      rendererRetired = true;
+    };
 
     window.addEventListener('keydown', closeOnEscape);
-    window.addEventListener('pagehide', retireRenderer);
+    window.addEventListener('pagehide', retireOnPageHide);
     return () => {
       window.removeEventListener('keydown', closeOnEscape);
-      window.removeEventListener('pagehide', retireRenderer);
+      window.removeEventListener('pagehide', retireOnPageHide);
     };
   });
 
