@@ -763,6 +763,7 @@ if ($CheckConnectionUi) {
         foreach ($Case in @(
                 @{ Phase = 'deferred' },
                 @{ Phase = 'local' },
+                @{ Phase = 'server-setup-ui'; Config = @{ mode = 'local' } },
                 @{ Phase = 'managed'; ExternalRelay = $true; Config = @{ mode = 'managed'; sshTarget = "ssh://imp-fixture@127.0.0.1:$Port" } },
                 @{ Phase = 'managed-structured'; ExternalRelay = $true; Config = @{ mode = 'local' } },
                 # A disk-only startup with a saved Managed login preserves the existing adoption behavior.
@@ -776,6 +777,7 @@ if ($CheckConnectionUi) {
                 @{ Phase = 'code-restart' },
                 @{ Phase = 'legacy'; Config = @{} },
                 @{ Phase = 'invalid' })) {
+            if ($Case.Phase -eq 'server-setup-ui' -and !$ServerArchiveManifest) { continue }
             if ($Case.Phase -eq 'code-restart' -and $FailedPhases -contains 'code') { continue }
             if ($null -ne $Case.Config) {
                 [IO.File]::WriteAllText($TunnelConfig, ($Case.Config | ConvertTo-Json))

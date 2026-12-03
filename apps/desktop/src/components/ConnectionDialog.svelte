@@ -20,6 +20,7 @@
     type ManagedCheckResult,
   } from '../lib/tunnel.ts';
   import { parseConnectionCode } from '../lib/connection-code.ts';
+  import ServerSetupPanel from './ServerSetupPanel.svelte';
 
   let {
     settings,
@@ -90,8 +91,12 @@
   let activeCheck: number | null = null;
   let checking = $state(false);
   let cancelRequested = $state(false);
-  let checkResult = $state<ManagedCheckResult | null>(null);
+  let checkResult = $state<ManagedCheckResult | 'unrecognized' | null>(null);
   let checkButton = $state<HTMLButtonElement>();
+  let setupButton = $state<HTMLButtonElement>();
+  let setupDestination = $state<ManagedCheckDestination | null>(null);
+  let setupHandoff = $state(false);
+  let rendererRetired = false;
   let cancelCheckButton = $state<HTMLButtonElement>();
   let confirmingDiscard = $state(false);
   let cancelDiscardButton = $state<HTMLButtonElement>();
@@ -122,8 +127,17 @@
     $managedGameplayRestartRequired ? GAMEPLAY_RETIREMENT_UNCONFIRMED : settings?.routeIssue,
   );
   const gameplayBlocked = $derived(routeIssue === GAMEPLAY_RETIREMENT_UNCONFIRMED);
+  const setupCandidate = $derived(mode === 'managed' ? managedDestination(true, false) : null);
   const checkBlocked = $derived(
     checking || cancelRequested || $managedCheckPending || $managedCheckRestartRequired || gameplayBlocked,
+  );
+  const setupHint = $derived(checkResult === 'forwarding_unavailable' || checkResult === 'connection_failed');
+  const setupRelayReached = $derived(
+    setupHandoff &&
+      (checkResult === 'down' ||
+        checkResult === 'live' ||
+        checkResult === 'stale' ||
+        checkResult === 'no_usable_state'),
   );
   const checkStatus = $derived(
     $managedCheckRestartRequired || gameplayBlocked
@@ -136,12 +150,14 @@
             ? 'Finishing previous check…'
             : checkResult === null
               ? ''
-              : CHECK_MESSAGES[checkResult],
+              : setupHandoff && checkResult === 'down'
+                ? 'Imp is reachable through SSH; waiting for TinyFugue.'
+                : CHECK_MESSAGES[checkResult === 'unrecognized' ? 'connection_failed' : checkResult],
   );
 
   // Rebuild the draft only when the native settings actually load or save.
   $effect(() => {
-    untrack(invalidateCheck);
+    untrack(invalidateDraftOperations);
     if (settings === null) return;
     const current = settings.saved;
     mode = current?.mode ?? null;
@@ -185,14 +201,50 @@
     };
 
     window.addEventListener('keydown', closeOnEscape);
-    return () => window.removeEventListener('keydown', closeOnEscape);
+    window.addEventListener('pagehide', retireRenderer);
+    return () => {
+      window.removeEventListener('keydown', closeOnEscape);
+      window.removeEventListener('pagehide', retireRenderer);
+    };
   });
 
-  onDestroy(invalidateCheck);
+  onDestroy(retireRenderer);
 
   function close(): void {
-    invalidateCheck();
+    invalidateDraftOperations();
     onclose();
+  }
+
+  function retireRenderer(): void {
+    rendererRetired = true;
+    invalidateDraftOperations();
+  }
+
+  function invalidateDraftOperations(): void {
+    setupDestination = null;
+    setupHandoff = false;
+    invalidateCheck();
+  }
+
+  function openServerSetup(): void {
+    if (rendererRetired || saving || checkBlocked || setupDestination !== null || setupCandidate === null)
+      return;
+    edit();
+    setupDestination = setupCandidate;
+  }
+
+  async function leaveServerSetup(continueToCheck: boolean): Promise<void> {
+    if (rendererRetired || setupDestination === null) return;
+    setupDestination = null;
+    setupHandoff = continueToCheck;
+    await tick();
+    if (rendererRetired || mode !== 'managed' || setupDestination !== null) return;
+    if (continueToCheck && setupHandoff) {
+      checkButton?.focus();
+      await checkConnection();
+    } else {
+      setupButton?.focus();
+    }
   }
 
   function invalidateCheck(): void {
@@ -213,7 +265,7 @@
   }
 
   async function checkConnection(): Promise<void> {
-    if (mode !== 'managed' || saving || checkBlocked) return;
+    if (rendererRetired || mode !== 'managed' || saving || checkBlocked || setupDestination !== null) return;
     issue = null;
     checkResult = null;
     const destination = managedDestination(true);
@@ -238,11 +290,11 @@
         result !== GAMEPLAY_RETIREMENT_UNCONFIRMED &&
         (!cancelRequested || result === 'cancelled')
       ) {
-        checkResult = Object.hasOwn(CHECK_MESSAGES, result) ? result : 'connection_failed';
+        checkResult = Object.hasOwn(CHECK_MESSAGES, result) ? result : 'unrecognized';
       }
       cancelRequested = false;
     } catch {
-      checkResult = 'connection_failed';
+      checkResult = 'unrecognized';
     }
   }
 
@@ -309,10 +361,11 @@
     );
   }
 
-  function managedDestination(checking = false): ManagedCheckDestination | null {
+  function managedDestination(checking = false, reportIssue = true): ManagedCheckDestination | null {
     if (useSshAlias) {
       const target = sshTarget.trim();
       if (!target || (checking && !validCheckSshTarget(target))) {
+        if (!reportIssue) return null;
         issue = {
           field: 'ssh',
           message: target
@@ -329,17 +382,20 @@
     const username = sshUsername.replace(/^ +| +$/g, '');
     const port = sshPort.replace(/^ +| +$/g, '');
     if (!validSshHost(host)) {
+      if (!reportIssue) return null;
       issue = { field: 'server', message: 'Enter a server hostname or IP address.' };
       serverField?.focus();
       return null;
     }
     if (!SSH_USERNAME.test(username)) {
+      if (!reportIssue) return null;
       issue = { field: 'username', message: 'Enter a valid SSH username.' };
       usernameField?.focus();
       return null;
     }
     const portNumber = Number(port);
     if (port && (!/^[0-9]+$/.test(port) || portNumber < 1 || portNumber > 65535)) {
+      if (!reportIssue) return null;
       issue = { field: 'port', message: 'Enter a port from 1 to 65535.' };
       portField?.focus();
       return null;
@@ -359,7 +415,7 @@
   }
 
   function edit(): void {
-    invalidateCheck();
+    invalidateDraftOperations();
     confirmingDiscard = false;
     saved = false;
     issue = null;
@@ -430,6 +486,8 @@
 
   async function save(discardConfirmed = false): Promise<void> {
     if (
+      rendererRetired ||
+      setupDestination !== null ||
       loadError !== null ||
       settings === null ||
       mode === null ||
@@ -552,6 +610,19 @@
       <p class="error" role="alert">{loadError}</p>
     {:else if settings === null}
       <p class="loading" role="status">Loading connection settings…</p>
+    {:else if setupDestination !== null}
+      <div class="server-setup">
+        <ServerSetupPanel
+          destination={setupDestination}
+          onback={() => void leaveServerSetup(false)}
+          oncontinue={() => void leaveServerSetup(true)}
+        />
+      </div>
+      <div class="form-actions">
+        <button bind:this={footerClose} class="manager-btn secondary" type="button" onclick={close}>
+          Close
+        </button>
+      </div>
     {:else}
       <dl class="connection-summary">
         <div>
@@ -761,12 +832,36 @@
                   onclick={cancelCheck}>Cancel check</button
                 >
               {/if}
+              <button
+                bind:this={setupButton}
+                class="manager-btn secondary"
+                name="open-server-setup"
+                type="button"
+                disabled={saving}
+                aria-disabled={checkBlocked || setupCandidate === null || undefined}
+                onclick={openServerSetup}>Set up Imp on this server</button
+              >
             </div>
             <p id="managed-check-help" class="mode-help">
               Checks the remote Imp node without saving. It does not verify your character, updates during
               play, or actions.
             </p>
+            <p class="mode-help">
+              New to Imp on this server? Set it up. Already installed? Check the connection.
+            </p>
             <p id="managed-check-status" role="status" class="mode-help">{checkStatus}</p>
+            {#if checkStatus && setupHint}
+              <p class="mode-help setup-followup" role="status">
+                If Imp isn't installed on this server yet, choose Set up Imp on this server.
+              </p>
+            {/if}
+            {#if checkStatus && setupRelayReached}
+              <p class="mode-help setup-followup" role="status">
+                {#if checkResult !== 'down'}The Imp relay responded through SSH.{/if}
+                After saving, log in with TinyFugue and confirm Imp shows the right character and its vitals change
+                during play.
+              </p>
+            {/if}
           </div>
         {:else if mode === 'direct'}
           {#if manualEntry}
@@ -938,6 +1033,12 @@
     border-radius: var(--radius);
     background: var(--panel);
     color: var(--text);
+  }
+
+  .server-setup + .form-actions,
+  #managed-check-help + .mode-help,
+  .setup-followup {
+    margin-top: var(--space-4);
   }
 
   header {

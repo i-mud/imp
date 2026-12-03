@@ -1,5 +1,5 @@
 // Disposable controlled-Chromium acceptance for the connection manager. Usage:
-//   CHROME=/path/to/chrome node scripts/run-browser-connection.mjs <browser-direct|browser-managed> [screenshot-dir]
+//   CHROME=/path/to/chrome node scripts/run-browser-connection.mjs <browser-direct|browser-managed|browser-server-setup> [screenshot-dir]
 // Starts its own Vite dev server on 1420 (refuses an occupied port) and a headless Chromium with a
 // throwaway profile and loopback-only debugger, runs the phase against the exact nonce page, then removes both.
 // Set CHROME_NO_SANDBOX=1 only inside an already isolated container that cannot run Chromium's sandbox.
@@ -13,9 +13,9 @@ import { fileURLToPath } from 'node:url';
 
 const [phase, screenshots] = process.argv.slice(2);
 const chrome = process.env.CHROME;
-if (!['browser-direct', 'browser-managed'].includes(phase) || !chrome) {
+if (!['browser-direct', 'browser-managed', 'browser-server-setup'].includes(phase) || !chrome) {
   console.error(
-    'Usage: CHROME=<chromium> node scripts/run-browser-connection.mjs <browser-direct|browser-managed> [screenshot-dir]',
+    'Usage: CHROME=<chromium> node scripts/run-browser-connection.mjs <browser-direct|browser-managed|browser-server-setup> [screenshot-dir]',
   );
   process.exit(2);
 }

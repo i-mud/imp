@@ -108,6 +108,7 @@ about to contradict it.
 | [0011 (rename)](decisions/0011-rename-to-imp.md)                    | historical TinyScry-to-Imp identity decision       |
 | [0011 (node)](decisions/0011-local-client-adapters-and-imp-node.md) | MUD-client adapters attach locally to an Imp node  |
 | [0012](decisions/0012-client-neutral-gmcp-adapters.md)              | MUD-specific GMCP interpretation is client-neutral |
+| [0013](decisions/0013-consented-remote-provisioning.md)             | candidate: consented, fresh-only Managed SSH setup |
 
 ## Invariants worth knowing before you edit
 

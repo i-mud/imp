@@ -18,10 +18,12 @@ payload. Imp treats all of it as adversarial input.
 | node ingest/action/helper       | `services/relay/src/imp_relay/protocol.py`                                       |
 | HUD state and action result     | `packages/protocol/src/decode.ts`                                                |
 | Managed SSH diagnostic state    | `apps/desktop/src-tauri/src/managed_check/protocol.rs`                           |
+| Managed SSH setup records       | `apps/desktop/src-tauri/src/server_setup/records.rs`                             |
 | TinyFugue final action delivery | `action_consumer.py` plus the private exact-context marker and `/imp_send` fence |
 | Mudlet final action delivery    | Lua exact-context check immediately before `send(command, false)`                |
 
-Bounds and character rules are specified once in `packages/protocol/SPEC.md`.
+Game protocol bounds and character rules are in `packages/protocol/SPEC.md`.
+Setup's separate record contract is `deploy/provision-contract.json`.
 
 ## Host-local trust model
 
@@ -153,6 +155,53 @@ existing verification behavior. Trusted OpenSSH configuration is still
 active, can rewrite the destination or run local commands such as `Match
 exec` and `ProxyCommand`, and can start a jump client with its own policy.
 Imp neither rewrites that configuration nor repairs host trust.
+
+The setup and diagnostic target clients are stricter than legacy alias
+gameplay. On Windows they use the native system OpenSSH client, require
+pre-established target trust and noninteractive authentication for both
+destination forms, and don't prompt for or manage credentials. Trusted
+configuration can still select another endpoint and independently launch proxy
+or jump processes; the target's overrides don't propagate to those children.
+
+### Managed SSH server setup (candidate)
+
+**Check connection** still never runs remote commands. The separate
+**Check this server** and **Install on server** operations use the single
+fixed remote command `/bin/sh -s`, with build-embedded scripts on stdin.
+Native code validates the same destination grammar, puts the destination
+after `--`, and passes only validated header values; the selected startup
+path is base64 data, not shell syntax. The full script must arrive before
+dispatch. No remote output becomes command input. The launched target uses
+strict host-key checks, `BatchMode=yes`, no TTY, no configured remote or
+local command, no SSH multiplexing, and no agent, X11 or port forwarding.
+Neither it nor Imp opens a listener for setup.
+
+The host probe is read-only and advisory. The player approves the shown
+destination and exact active startup file before the renderer requests
+installation. Native and remote input validation and remote admission do
+not rely on the renderer's consent or prerequisite UI to decide where it
+is safe to write. Admission and the installer both revalidate a fresh,
+supported non-root account under the shared lock. They reject unsafe
+ownership, links, write permissions, ACLs and uncertain absence; they
+don't repair paths. Fresh-only setup uses no `sudo`, Direct edge helper or
+gateway retirement. Same-user and root processes on the server remain
+trusted; this is not isolation from other host-local processes.
+
+The remote runner checks the desktop's build-bound archive SHA-256 before
+extraction, then the official sidecar in release mode and the bundle's own
+inventory during install. Candidate builds only accept the matching preseeded
+archive; unbound binaries cannot provision. This binds artifacts to a build
+and detects substitution, not an independent publisher signature.
+
+The native boundary accepts only capped, validated `IMP1` records with coherent
+facts and outcomes; malformed or incomplete evidence is not a successful
+install. Raw SSH output never reaches the renderer or desktop log. Operator
+logs and attempt records are private to the remote account. A detected Direct
+configuration is a local observation, not gateway health or reachability.
+See the [runtime card](../processes/managed-runtime.md#guided-server-setup-candidate)
+and [decision record](../decisions/0013-consented-remote-provisioning.md).
+
+### Direct WSS credentials
 
 Direct WSS mode uses one 256-bit pairing token for the authenticated remote
 gateway:
