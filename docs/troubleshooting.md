@@ -92,6 +92,79 @@ what was running. Quit and reopen Imp; reloading the HUD cannot clear this
 fault. If the port is occupied by another program or your own SSH tunnel,
 release it yourself before trying Managed SSH again.
 
+## Guided server setup (candidate)
+
+These results apply to the unreleased **Set up Imp on this server** flow, not
+to the published Managed **Check connection**. Start with **Check this
+server**; it does not install or save anything.
+
+- **Eligible server:** Confirm the six
+  [TinyFugue prerequisites](quickstart/tinyfugue-remote.md#guided-server-setup-unreleased-candidate)
+  and select the actual file. A low disk-space warning is advisory; free space if needed.
+- **Existing installation, matching version:** Use **Continue** or **Check
+  connection**. A version match alone does not verify installed bytes or capture.
+- **Existing installation, other or unknown version:** Guided setup does not
+  update, downgrade or repair it. Check the connection if appropriate, or
+  ask the operator about the [manual upgrade](../deploy/README.md#normal-upgrade).
+- **Existing Direct setup:** Guided setup won't change it. Use
+  [Direct WSS](../deploy/direct-wss.md) for that deployment; a detected setup
+  does not establish that its gateway works or is reachable.
+- **Installation in progress:** Wait and use **Check again**. The shared lock
+  does not identify a particular attempt or say what changed.
+- **Needs recovery:** Don't install again. Use the
+  [operator recovery steps](../deploy/README.md#guided-setup-recovery).
+- **Unsafe paths:** Ask the owner to check ownership, links, group or other
+  write access, default or extended ACLs, and the systemd user unit destination.
+  The installer will not change permissions to make a host eligible.
+- **Indeterminate:** Imp couldn't establish the current state. Ask the
+  operator to check existing files, units and the user manager; unknown is
+  not a clean host.
+- **Missing prerequisites:** Ask the operator to check the listed tools and
+  that the login can access its systemd user manager. Imp cannot install
+  packages or enable lingering for you.
+- **Unsupported account:** Sign in as the non-root account that actually runs TinyFugue.
+- **Unsupported platform:** Guided setup requires Debian 12+ or Ubuntu 24.04+,
+  x86_64 and glibc 2.36+. Check the
+  [manual installer requirements](../deploy/README.md#install-from-a-release-bundle).
+
+If SSH trust or sign-in fails, resolve it with the operator using
+[verified Windows OpenSSH](../deploy/ssh.md#managed-ssh); do not bypass the
+host-key check. If commands aren't allowed, set up the server manually with
+the operator; a working Managed forward need not allow commands. If a login
+needs prompts, use the [External SSH](../deploy/ssh.md#external-ssh) route
+after manual installation. A missing candidate archive requires the
+[same-run archive](../deploy/README.md#preseed-the-candidate-archive), not any release
+with a matching filename. If the startup file is refused, select the existing
+regular, readable and writable file owned by the login; use the verified real
+file rather than a symlink and ask the operator to check unsafe parents.
+
+- **Stopped waiting, disconnected or invalid response:** Don't assume setup
+  failed, finished or rolled back. Check the same server read-only and use
+  what it recorded. No retry starts automatically.
+- **Failed before installation changes:** Read the reason, then check the
+  server again before trying. A digest or sidecar mismatch requires obtaining
+  the correct pair, not bypassing verification.
+- **Failed with rollback verified:** The recorded restoration passed. Check
+  current readiness again before explicitly approving a retry.
+- **Unresolved:** If the record is missing or invalid, or rollback was
+  incomplete, preserve the records and backups and follow
+  [guided setup recovery](../deploy/README.md#guided-setup-recovery). No
+  absence result substitutes for rollback evidence.
+- **Finished but couldn't verify the installation:** Don't reinstall. Ask
+  the operator to review the retained installation and its records.
+- **Installed:** Treat previous capture, verification, service or health
+  results as historical on any later check. If current relay/feed or health
+  is unconfirmed, check [the user services](../deploy/README.md#verifying-the-deployment).
+  Without [lingering](../deploy/README.md#user-lingering), they can stop after logout.
+
+If capture needs review, or its report cannot establish what changed, inspect
+the [actual startup file](../deploy/README.md#tinyfugue-startup-file) for one
+`/load ~/.config/imp/capture.tf` before connection or login. If Imp reports
+the line was inserted or already present, the player still needs to check
+load order. A successful Managed check means the relay answered at that
+moment. After saving, the intended character's changing vitals are the
+final check, not the setup result or a waiting status.
+
 ## Imp is connected but shows no character
 
 - **Meaning:** **Connected to relay** / **Waiting for game data…** means Imp

@@ -46,6 +46,17 @@ Relevant Imp security boundaries include:
 - shared GMCP normalization and protocol validation; and
 - server installation and update behavior.
 
+Unreleased guided Managed SSH server setup adds two separate operations:
+a read-only host probe and an explicitly approved fresh-only installation.
+Both require pre-established SSH host trust and noninteractive
+authentication. They do not accept arbitrary commands, request or store
+SSH credentials, or change host trust. Installation uses the archive digest
+bound into the desktop build; a matching digest or release checksum is not an
+independent publisher signature. Setup never elevates privileges or changes
+an existing deployment. See the
+[provisioning trust boundary](docs/architecture/boundaries/trust-boundary.md#managed-ssh-server-setup-candidate)
+for exact limits, including trusted OpenSSH configuration and host-local trust.
+
 Vulnerabilities that exist entirely in an upstream dependency or MUD client
 itself should normally be reported to that upstream project unless Imp
 introduces or materially worsens the issue.

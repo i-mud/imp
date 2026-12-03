@@ -4,6 +4,7 @@ param(
     [int]$ProvisionSeconds = 60,
     [switch]$CheckConnectionUi,
     [switch]$CheckManagedDiagnostic,
+    [string]$ServerArchiveManifest,
     [string]$ScreenshotDirectory
 )
 
@@ -18,6 +19,8 @@ param(
 # The additional real-SSH scenario needs the stock Windows OpenSSH server on the disposable runner.
 $ErrorActionPreference = 'Stop'
 if ($ScreenshotDirectory -and !$CheckConnectionUi) { throw 'Screenshots require -CheckConnectionUi' }
+if ($ServerArchiveManifest -and !$CheckConnectionUi) { throw 'Installed server binding requires -CheckConnectionUi' }
+if ($ServerArchiveManifest) { $ServerArchiveManifest = (Resolve-Path -LiteralPath $ServerArchiveManifest).Path }
 if ($CheckManagedDiagnostic -and (!$CheckConnectionUi -or $env:IMP_ACCEPTANCE_RUNNER -ne 'github-hosted')) {
     throw 'Real SSH acceptance requires -CheckConnectionUi on a disposable GitHub-hosted Windows runner'
 }
@@ -478,6 +481,9 @@ function Invoke-ConnectionUi($Process, [string]$Phase, [int]$FixturePort = 0, [s
     if ($ScreenshotDirectory) { $Arguments += $ScreenshotDirectory }
     elseif ($ManagedFixtureDirectory) { $Arguments += '-' }
     if ($ManagedFixtureDirectory) { $Arguments += $ManagedFixtureDirectory, $Process.Id }
+    if ($Phase -eq 'server-setup-capability') {
+        $Arguments += '--server-archive-manifest', $ServerArchiveManifest
+    }
     & $Node @Arguments
     if ($LASTEXITCODE) {
         if ($env:GITHUB_ACTIONS -eq 'true' -and $env:IMP_ACCEPTANCE_RUNNER -eq 'github-hosted') {
@@ -733,6 +739,7 @@ try {
     Assert-OwnedNode $StandardError
     if (Test-Path $TunnelConfig) { throw 'First launch unexpectedly wrote connection settings' }
     if ($CheckConnectionUi) { Invoke-ConnectionUi $App 'first' }
+    if ($ServerArchiveManifest) { Invoke-ConnectionUi $App 'server-setup-capability' }
     if (Test-Path $TunnelConfig) { throw 'Deferring first-use setup wrote connection settings' }
     # Checked last so a crash during the final poll interval or the checks above still fails.
     if ($App.HasExited) { throw ('Installed desktop exited with 0x{0:X8}' -f $App.ExitCode) }
@@ -756,6 +763,7 @@ if ($CheckConnectionUi) {
         foreach ($Case in @(
                 @{ Phase = 'deferred' },
                 @{ Phase = 'local' },
+                @{ Phase = 'server-setup-ui'; Config = @{ mode = 'local' } },
                 @{ Phase = 'managed'; ExternalRelay = $true; Config = @{ mode = 'managed'; sshTarget = "ssh://imp-fixture@127.0.0.1:$Port" } },
                 @{ Phase = 'managed-structured'; ExternalRelay = $true; Config = @{ mode = 'local' } },
                 # A disk-only startup with a saved Managed login preserves the existing adoption behavior.
@@ -769,6 +777,7 @@ if ($CheckConnectionUi) {
                 @{ Phase = 'code-restart' },
                 @{ Phase = 'legacy'; Config = @{} },
                 @{ Phase = 'invalid' })) {
+            if ($Case.Phase -eq 'server-setup-ui' -and !$ServerArchiveManifest) { continue }
             if ($Case.Phase -eq 'code-restart' -and $FailedPhases -contains 'code') { continue }
             if ($null -ne $Case.Config) {
                 [IO.File]::WriteAllText($TunnelConfig, ($Case.Config | ConvertTo-Json))

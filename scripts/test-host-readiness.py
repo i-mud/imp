@@ -24,7 +24,7 @@ IMAGES = {"debian:12": True, "ubuntu:24.04": True, "debian:11": False, "ubuntu:2
 EVALUATION_TOOLS = "uname id stat ls flock readlink getconf systemctl".split()
 INSTALL_TOOLS = (
     "bash curl sha256sum cmp tar gzip mktemp base64 setsid timeout df install dirname mkdir "
-    "chmod cp cat ln mv rm rmdir sync tr"
+    "chmod cp cat ln mv rm rmdir sync tr date sleep"
 ).split()
 SYSTEMCTL = """#!/bin/sh
 [ "${1-}" = --user ] && shift

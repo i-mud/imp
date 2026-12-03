@@ -289,34 +289,51 @@ export async function restoreManagedCheckState(): Promise<void> {
   }
 }
 
-export function checkManagedConnection(
-  destination: ManagedCheckDestination,
-): { requestId: number; result: Promise<CheckOutcome> } | null {
+export function startManagedRequest<T>(
+  run: (requestId: number) => Promise<T>,
+  failure: T,
+  retirementOutcome: (result: T) => string | undefined,
+): { requestId: number; result: Promise<T> } | null {
   if (!isTauriRuntime() || get(checkPending) || get(checkRestartRequired) || get(gameplayRestartRequired)) {
     return null;
   }
 
+  const requestId = nextManagedRequestId();
+  checkPending.set(true);
+  const result = (async (): Promise<T> => {
+    try {
+      const outcome = await run(requestId);
+      const retirement = retirementOutcome(outcome);
+      if (retirement !== undefined) recordRetirementFault(retirement);
+      return outcome;
+    } catch {
+      return failure;
+    } finally {
+      // Cancellation only signals the request; the original command reports its retirement outcome.
+      checkPending.set(false);
+    }
+  })();
+  return { requestId, result };
+}
+
+function nextManagedRequestId(): number {
   // Native stays up across WebView reloads; keep only the request counter in this session.
   const requestId = Number(sessionStorage.getItem(MANAGED_CHECK_SEQUENCE_KEY)) + 1;
   if (!Number.isSafeInteger(requestId) || requestId < 1) {
     throw new Error('Invalid Managed connection check sequence.');
   }
   sessionStorage.setItem(MANAGED_CHECK_SEQUENCE_KEY, String(requestId));
+  return requestId;
+}
 
-  checkPending.set(true);
-  const result = (async (): Promise<CheckOutcome> => {
-    try {
-      const outcome = await invoke<CheckOutcome>('check_managed_connection', { requestId, destination });
-      recordRetirementFault(outcome);
-      return outcome;
-    } catch {
-      return 'connection_failed';
-    } finally {
-      // Cancellation only signals the check; the original command reports its retirement outcome.
-      checkPending.set(false);
-    }
-  })();
-  return { requestId, result };
+export function checkManagedConnection(
+  destination: ManagedCheckDestination,
+): { requestId: number; result: Promise<CheckOutcome> } | null {
+  return startManagedRequest<CheckOutcome>(
+    (requestId) => invoke('check_managed_connection', { requestId, destination }),
+    'connection_failed',
+    (outcome) => outcome,
+  );
 }
 
 export async function cancelManagedConnection(requestId: number): Promise<void> {

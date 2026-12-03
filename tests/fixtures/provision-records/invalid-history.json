@@ -1,0 +1,39 @@
+[
+  {
+    "name": "history for different attempt",
+    "from": "IMP1 o_attempt=20261201T010203Z-0123abcd\n",
+    "to": "IMP1 o_attempt=20261201T010203Z-0123abce\n"
+  },
+  {
+    "name": "historical disposition conflict",
+    "from": "IMP1 attempt_state=installed\n",
+    "to": "IMP1 attempt_state=installed_unverified\n"
+  },
+  { "name": "terminal history lacks referenced report", "from": "IMP1 r_exit=0\n", "to": "" },
+  {
+    "name": "historical verified report lacks version",
+    "from": "IMP1 r_version=1.2.3\n",
+    "to": "IMP1 r_version=unknown\n"
+  },
+  { "name": "resolution observation missing", "from": "IMP1 attempt_resolved=no\n", "to": "" },
+  {
+    "name": "duplicate resolution observation",
+    "from": "IMP1 attempt_resolved=no\n",
+    "to": "IMP1 attempt_resolved=no\nIMP1 attempt_resolved=yes\n"
+  },
+  {
+    "name": "successful outcome marked manually resolved",
+    "from": "IMP1 attempt_resolved=no\n",
+    "to": "IMP1 attempt_resolved=yes\n"
+  },
+  {
+    "name": "resolution observation contains path",
+    "from": "IMP1 attempt_resolved=no\n",
+    "to": "IMP1 attempt_resolved=/home/user/.tfrc\n"
+  },
+  {
+    "name": "tfrc observation contains path",
+    "from": "IMP1 tfrc=present\n",
+    "to": "IMP1 tfrc=/home/user/.tfrc\n"
+  }
+]

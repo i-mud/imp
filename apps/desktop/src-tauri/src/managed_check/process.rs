@@ -91,12 +91,38 @@ fn run_command(
     on_spawn: impl FnOnce(u32),
     on_cleanup: impl FnOnce(Duration),
 ) -> CheckOutcome {
+    let result = run_exchange(
+        command,
+        deadline,
+        cancelled,
+        on_spawn,
+        on_cleanup,
+        |stream| {
+            let result = protocol::exchange(&mut *stream, deadline);
+            if result == CheckResult::ConnectionFailed && !stream.received {
+                stream.ssh_failure().unwrap_or(result)
+            } else {
+                result
+            }
+        },
+    )?;
+    Ok(result.unwrap_or_else(|result| result))
+}
+
+pub(crate) fn run_exchange<T>(
+    command: &Command,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    on_spawn: impl FnOnce(u32),
+    on_cleanup: impl FnOnce(Duration),
+    exchange: impl FnOnce(&mut Duplex<'_>) -> T,
+) -> Result<Result<T, CheckResult>, RetirementEvidence> {
     let check = || stop_reason(cancelled.load(Ordering::Acquire), Instant::now(), deadline);
     if let Some(result) = check() {
-        return Ok(result);
+        return Ok(Err(result));
     }
     let Ok(owner) = RuntimeOwner::new() else {
-        return Ok(CheckResult::ConnectionFailed);
+        return Ok(Err(CheckResult::ConnectionFailed));
     };
     let mut child =
         match owner.spawn_duplex_interruptible(command.get_program(), command.get_args(), &|| {
@@ -107,24 +133,19 @@ fn run_command(
             }
         }) {
             Ok(child) => child,
-            Err(error) => return spawn_outcome(error, check),
+            Err(error) => return spawn_outcome(error, check).map(Err),
         };
     let result = match catch_unwind(AssertUnwindSafe(|| {
         let (result, cleanup_started) = match Duplex::new(&mut child, &owner, cancelled, deadline) {
             Ok(mut stream) => {
                 on_spawn(stream.child.id());
-                let result = protocol::exchange(&mut stream, deadline);
-                let result = if result == CheckResult::ConnectionFailed && !stream.received {
-                    stream.ssh_failure().unwrap_or(result)
-                } else {
-                    result
-                };
+                let result = exchange(&mut stream);
                 (
-                    check().unwrap_or(result),
+                    check().map_or(Ok(result), Err),
                     stream.retirement_started.unwrap_or_else(Instant::now),
                 )
             }
-            Err(_) => (CheckResult::ConnectionFailed, Instant::now()),
+            Err(_) => (Err(CheckResult::ConnectionFailed), Instant::now()),
         };
 
         let retired = retire(&owner, &mut child, cleanup_started + DIAGNOSTIC_CLEANUP);
@@ -140,11 +161,11 @@ fn run_command(
     finish_exchange(result, owner, child)
 }
 
-fn finish_exchange(
-    result: Option<CheckResult>,
+fn finish_exchange<T>(
+    result: Option<T>,
     owner: RuntimeOwner,
     child: OwnedChild,
-) -> CheckOutcome {
+) -> Result<T, RetirementEvidence> {
     if let Some(result) = result {
         Ok(result)
     } else {
@@ -218,8 +239,8 @@ fn spawn_failure(error: &io::Error) -> CheckResult {
     }
 }
 
-struct Duplex<'a> {
-    stdin: File,
+pub(crate) struct Duplex<'a> {
+    stdin: Option<File>,
     stdout: File,
     stderr: File,
     // Overflow and read errors discard evidence but continue draining the pipe.
@@ -250,7 +271,7 @@ impl<'a> Duplex<'a> {
             nonblocking(pipe)?;
         }
         Ok(Self {
-            stdin,
+            stdin: Some(stdin),
             stdout,
             stderr,
             diagnostic: Some(Vec::new()),
@@ -263,6 +284,63 @@ impl<'a> Duplex<'a> {
             cancelled,
             deadline,
         })
+    }
+
+    /// Upload and drain together: SSH/login output must not backpressure script delivery.
+    pub(crate) fn transfer(
+        &mut self,
+        mut input: &[u8],
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> io::Result<Option<SshExit>> {
+        let mut eof = false;
+        let mut buffer = [0; 4096];
+        loop {
+            self.pump()?;
+            let mut progressed = false;
+            if let Some(stdin) = &mut self.stdin {
+                match stdin.write(input) {
+                    Ok(count) => {
+                        input = &input[count..];
+                        progressed = count != 0;
+                    }
+                    Err(error) if retry(&error) => {}
+                    // Finish reading exit evidence even if SSH closed its input.
+                    Err(_) => self.stdin = None,
+                }
+                if input.is_empty() {
+                    self.stdin = None;
+                }
+            }
+            if !eof {
+                let count = buffer.len().min(limit - output.len() + 1);
+                match pipe_read(&mut self.stdout, &mut buffer[..count]) {
+                    Ok(0) => eof = true,
+                    Ok(count) => {
+                        if count > limit - output.len() {
+                            return Ok(None);
+                        }
+                        output.extend_from_slice(&buffer[..count]);
+                        progressed = true;
+                    }
+                    Err(error) if retry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(exit) = self.exit.filter(|_| eof && self.stderr_eof) {
+                return Ok(Some(SshExit {
+                    code: exit.code(),
+                    fatal: self
+                        .diagnostic
+                        .as_deref()
+                        .and_then(|bytes| ssh_fatal(bytes, self.child.id())),
+                    delivered: input.is_empty(),
+                }));
+            }
+            if !progressed {
+                pause(self.deadline);
+            }
+        }
     }
 
     fn pump(&mut self) -> io::Result<()> {
@@ -343,6 +421,12 @@ impl<'a> Duplex<'a> {
     }
 }
 
+pub(crate) struct SshExit {
+    pub(crate) code: Option<i32>,
+    pub(crate) fatal: Option<CheckResult>,
+    pub(crate) delivered: bool,
+}
+
 impl Read for Duplex<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
@@ -366,7 +450,8 @@ impl Write for Duplex<'_> {
         }
         loop {
             self.pump()?;
-            match self.stdin.write(bytes) {
+            let stdin = self.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+            match stdin.write(bytes) {
                 #[cfg(windows)]
                 Ok(0) => pause(self.deadline), // A full byte-mode pipe writes no bytes.
                 Err(error) if retry(&error) => pause(self.deadline),
@@ -552,6 +637,48 @@ mod tests {
     use crate::tunnel_config::SshDestination;
     use std::io::BufRead;
     use std::sync::{mpsc, Arc};
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_transfer_closes_stdin_and_bounds_stdout() {
+        const LIMIT: usize = 64 * 1024;
+        let payload = vec![b'x'; 2 * LIMIT];
+        let transfer = |count: usize| {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "head -c \"$1\" /dev/zero && cat >/dev/null",
+                "setup-fixture",
+                &count.to_string(),
+            ]);
+            let mut output = Vec::new();
+            let result = run_exchange(
+                &command,
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
+                |_| {},
+                |_| {},
+                |stream| stream.transfer(&payload, &mut output, LIMIT),
+            )
+            .ok()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            (result, output.len())
+        };
+        // The Unix guardian uses a nested libtest process, which prints a preamble.
+        let (exit, preamble) = transfer(0);
+        assert_eq!(exit.unwrap().code, Some(0));
+        let at_limit = LIMIT - preamble;
+        let (exit, size) = transfer(at_limit);
+        let exit = exit.expect("stdout at the limit is valid");
+        assert!(exit.delivered);
+        assert_eq!(exit.code, Some(0));
+        assert_eq!(size, LIMIT);
+        let (exit, size) = transfer(at_limit + 1);
+        assert!(exit.is_none());
+        assert!(size <= LIMIT);
+    }
 
     #[test]
     #[ignore]

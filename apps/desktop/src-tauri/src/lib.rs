@@ -4,8 +4,8 @@ mod mudlet;
 mod node;
 mod remote_access;
 mod runtime;
-#[cfg(imp_server_binding)]
 mod server_artifact;
+mod server_setup;
 mod topmost;
 mod tray;
 mod tunnel;
@@ -126,6 +126,9 @@ pub fn run() {
             managed_check::check_managed_connection,
             managed_check::cancel_managed_connection,
             managed_check::managed_check_state,
+            server_setup::server_setup_capability,
+            server_setup::probe_managed_server,
+            server_setup::install_managed_server,
             alerts_muted
         ])
         .setup(|app| {

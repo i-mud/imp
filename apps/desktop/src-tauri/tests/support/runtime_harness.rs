@@ -10,6 +10,12 @@ mod managed_switch;
 #[path = "../../src/runtime.rs"]
 mod runtime;
 #[allow(dead_code)]
+#[path = "../../src/server_artifact.rs"]
+mod server_artifact;
+#[allow(dead_code)]
+#[path = "../../src/server_setup.rs"]
+mod server_setup;
+#[allow(dead_code)]
 #[path = "../../src/tunnel.rs"]
 mod tunnel;
 #[allow(dead_code)]
@@ -252,6 +258,50 @@ fn managed_check(args: &[std::ffi::OsString]) {
     }
 }
 
+fn server_setup(args: &[std::ffi::OsString]) {
+    let [operation, program, config, destination, rest @ ..] = args else {
+        panic!("invalid server setup fixture arguments");
+    };
+    use server_setup::records::Operation;
+    let (operation, startup) = match (operation.to_str().unwrap(), rest) {
+        ("probe", []) => (Operation::Probe, None),
+        ("install", [startup]) => (Operation::Install, Some(startup.to_str().unwrap().into())),
+        _ => panic!("invalid server setup fixture operation"),
+    };
+    let destination = serde_json::from_str(destination.to_str().unwrap()).unwrap();
+    let check = Arc::new(managed_check::ManagedCheck::default());
+    let worker_check = Arc::clone(&check);
+    let program = program.clone();
+    let config = config.clone();
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let result = server_setup::run_fixture(
+            &worker_check,
+            1,
+            operation,
+            destination,
+            startup,
+            &program,
+            &config,
+            |pid| println!("pid {pid}"),
+            |_| (),
+        );
+        println!("result {}", serde_json::to_string(&result).unwrap());
+        let _ = done.send(());
+    });
+    for command in io::stdin().lock().lines() {
+        match command.unwrap().as_str() {
+            "cancel" => check.cancel(1),
+            "shutdown" => break,
+            _ => panic!("invalid server setup fixture command"),
+        }
+    }
+    let outcome = check.shutdown();
+    outcome.report();
+    assert_eq!(outcome, managed_check::ShutdownOutcome::Retired);
+    finished.recv_timeout(runtime::DIAGNOSTIC_CLEANUP).unwrap();
+}
+
 fn managed_supervisor(directory: &Path) {
     let executable = std::env::current_exe().unwrap();
     let desktop = runtime::RuntimeOwner::new().unwrap();
@@ -460,6 +510,7 @@ fn main() {
             }
         }
         "managed-check" => managed_check(&args[2..]),
+        "server-setup" => server_setup(&args[2..]),
         mode @ ("ssh" | "ssh-structured") => {
             let (config, destination, local_port, pid_file, home) = match &args[2..] {
                 [config, host, username, port, local_port, pid_file, rest @ ..]

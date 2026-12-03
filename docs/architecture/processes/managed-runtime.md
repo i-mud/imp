@@ -27,7 +27,7 @@ client-adapter transport.
 | VPS authenticated gateway                   | `imp-gateway.service`           | loopback user service; state/action only                           |
 | desktop authenticated gateway               | desktop `GatewaySupervisor`     | active only when producer-side WSS is enabled                      |
 | Managed SSH consumer forward on `8789`      | desktop `TunnelSupervisor`      | at most one owned child per Imp process                            |
-| One-shot Managed SSH diagnostic             | native Managed check            | one owned foreground child per active check                        |
+| One-shot Managed SSH check or server setup  | native `ManagedCheck` slot      | one owned foreground SSH child per admitted operation              |
 | healthy pre-existing relay on `8789`        | whoever started it              | Managed mode may adopt and monitor it; never owns or signals it    |
 | WebSocket reconnect and HUD state           | `RelayStateSource` / HUD model  | transport-independent freshness presentation                       |
 
@@ -335,6 +335,72 @@ owned OpenSSH client. A missing relay doesn't necessarily produce that
 evidence: if sshd confirms the channel but closes it before any relay bytes
 arrive, `connection_failed` is the truthful result. Neither is a successful
 connection check.
+
+### Guided server setup (candidate)
+
+`server_setup_capability` exposes whether the Windows build has a binding,
+its version, source and archive SHA-256. `probe_managed_server` and
+`install_managed_server` use the same native admission, request ordering,
+cancellation and retirement rules as the existing Managed check. Check,
+probe, install and connection saves exclude one another; the running
+gameplay route remains independent. The probe and install own a foreground
+SSH client, not the remote services or gameplay tunnel. On Windows the
+target is pinned to system OpenSSH. See the
+[trust boundary](../boundaries/trust-boundary.md#managed-ssh-server-setup-candidate).
+
+The probe observes the shared installation lock without creating it.
+After consent, remote admission and `install.sh --fresh-only` recheck
+readiness under the same lock, held via an inherited file description.
+The runner is given its own session with redirected I/O and keeps the lock
+through outcome publication. The foreground SSH session stays open while
+waiting for it; the server's user manager may otherwise stop after the last
+session. **Stop waiting**, timeout or link loss is not remote cancellation
+or evidence of rollback. Reconciliation is a new read-only probe, not a
+retry. Runner survival across disconnect, session cleanup or reboot is not
+guaranteed. The installer does not enable lingering.
+
+The setup UI keeps nine evidence stages distinct:
+
+1. **SSH sign-in and server command:** a validated response proves the fixed
+   command answered.
+2. **Fresh installation admitted:** the host admitted a specific attempt
+   under the lock.
+3. **Installation transaction completed:** this does not depend on the
+   report having been published successfully.
+4. **Matching installed runtime verified:** immediate post-install checks
+   include the version, `runtime-check`, readiness and no Direct setup.
+5. **TinyFugue capture line:** inserted, already present, needs review, or
+   unknown. A missing or unconfirmed report cannot say what changed.
+6. **User services active and relay healthy:** both user units are active
+   and the local loopback health probe answered. This is separate from
+   runtime verification.
+7. **Check connection from this PC:** the existing Managed check received
+   Imp state protocol over SSH, even if the feed is down or stale.
+8. **Save and connect:** the player explicitly applies the gameplay route.
+9. **Intended character’s live vitals:** confirmed by the player during
+   play, not inferred from setup, connectivity or a retained snapshot.
+
+The runner validates and confirms report durability separately from
+outcome publication and the flush of restored filesystems before
+classifying a rollback as safe to retry.
+
+A probe reports current installation, service and health observations beside
+the recorded attempt, not in place of it. A matching historical archive and
+version don't attest to the current installed bytes; only the immediate,
+coherent install result can report current verification. A held shared lock
+doesn't establish the state of a particular attempt. Missing or invalid
+outcomes stay unresolved; all attempts are scanned for unresolved blockers,
+even when another attempt reported no changes. The operator
+[reviews retained evidence](../../../deploy/README.md#guided-setup-recovery)
+before creating any `resolved` marker. Later runs don't delete that evidence.
+
+**Continue** returns to the existing Managed check, which can establish
+relay reachability from the PC, but doesn't change settings. Only an explicit
+**Save and connect** can activate a different gameplay route. Neither the
+probe's local relay health nor its Direct configuration observation proves
+gateway reachability. The player checks that capture loads before login and
+that the intended character's vitals visibly update; live vitals do not
+prove load order.
 
 Gameplay runtime diagnostics preserve the same UI boundary. Local mode reads
 `NodeSupervisor` diagnostics; Managed/External loopback consumption uses tunnel

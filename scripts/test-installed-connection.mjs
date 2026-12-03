@@ -9,6 +9,12 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { createClickTracker } from './installed-click-evidence.mjs';
 import { setupManagedCheckBrowser } from './managed-check-browser-fixture.mjs';
+import {
+  matchingServer,
+  serverReport,
+  setupAttempt,
+  setupServerSetupBrowser,
+} from './server-setup-browser-fixture.mjs';
 
 // PowerShell verifies installed WebView ownership; the browser mode needs a dedicated headless profile.
 const endpoint = `http://127.0.0.1:${Number(process.argv[2])}`;
@@ -189,6 +195,8 @@ const SSH_PORT = `${DIALOG} input[name="ssh-port"]`;
 const SSH_ENTRY = `${DIALOG} button[name="ssh-representation"]`;
 const CHECK = `${DIALOG} button[name="check-managed-connection"]`;
 const CHECK_STATUS = `${DIALOG} #managed-check-status[role="status"]`;
+const SETUP_PANEL = `${DIALOG} section[aria-labelledby="server-setup-heading"]`;
+const SETUP_LABEL = 'Set up Imp on this server';
 const CHECK_COPY = {
   progress: 'Checking connection…',
   live: 'The remote Imp node reported live state during this check.',
@@ -366,12 +374,23 @@ async function assertFits() {
     if (!within(dialog, viewport)) return false;
     if (${J(browser)} && (!nativeSize || nativeSize.width !== Math.ceil(dialog.width) ||
       nativeSize.height !== Math.ceil(dialog.height))) return false;
-    if (${J(phase === 'managed-diagnostic')} &&
+    if (${J(phase === 'managed-diagnostic' || phase === 'server-setup-ui')} &&
       (Math.abs(innerWidth - dialog.width) > 1 || Math.abs(innerHeight - dialog.height) > 2)) return false;
-    for (const control of document.querySelectorAll(${J(DIALOG)} + ' :is(input, button, summary, #managed-check-help, #managed-check-status)')) {
+    const scrollRegion = document.querySelector(${J(SETUP_PANEL)});
+    const scrollsVertically = scrollRegion &&
+      /^(auto|scroll)$/.test(getComputedStyle(scrollRegion).overflowY) &&
+      scrollRegion.scrollHeight > scrollRegion.clientHeight;
+    if (scrollsVertically && (scrollRegion.scrollWidth > scrollRegion.clientWidth + 1 ||
+      !within(scrollRegion.getBoundingClientRect(), dialog))) return false;
+    for (const control of document.querySelectorAll(${J(DIALOG)} + ' :is(input, button, summary, #managed-check-help, #managed-check-status), ' + ${J(SETUP_PANEL)} + ' :is(a, textarea)')) {
       if (!control.getClientRects().length) continue;
       // The native window resizes asynchronously when the selected form changes.
       const box = control.getBoundingClientRect();
+      if (scrollsVertically && scrollRegion.contains(control)) {
+        const content = scrollRegion.getBoundingClientRect();
+        if (box.left < content.left - 1 || box.right > content.right + 1) return false;
+        continue;
+      }
       if (!within(box, viewport) || !within(box, dialog)) return false;
     }
     return true;
@@ -1613,7 +1632,446 @@ async function managedRoundTrip() {
   );
 }
 
+const panelButton = (text) => click(`${SETUP_PANEL} button`, text);
+const setupEntry = () => click(`${DIALOG} button`, SETUP_LABEL);
+const panelText = () => evaluate(`document.querySelector(${J(SETUP_PANEL)})?.innerText ?? ''`);
+const setupShows = (text) =>
+  waitFor(async () => (await panelText()).includes(text), `server setup text: ${text}`);
+const setupEntryFocused = () => evaluate(`document.activeElement?.textContent.trim() === ${J(SETUP_LABEL)}`);
+
+async function setupKey(text, key = 'Enter') {
+  await syncBrowserViewport();
+  const focused = () =>
+    evaluate(
+      `document.activeElement?.textContent.trim() === ${J(text)} ||
+     document.activeElement?.labels?.[0]?.textContent.trim() === ${J(text)}`,
+    );
+  for (let step = 0; step < 40 && !(await focused()); step++) await press('Tab');
+  ok(await focused(), `Tab did not reach ${text}`);
+  ok(
+    await evaluate(`(() => {
+    const element = document.activeElement;
+    const box = element.getBoundingClientRect();
+    return element.matches(':focus-visible') &&
+      element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  })()`),
+    `Keyboard focus on ${text} was clipped or hidden`,
+  );
+  await press(key);
+}
+
+async function browserServerSetup() {
+  const bridge = (expression) => evaluate(`window.serverSetupFixture.${expression}`);
+  const managed = (expression) => evaluate(`window.managedCheckFixture.${expression}`);
+  const destination = { sshTarget: 'imp-browser-fixture' };
+  let operation = 0;
+  let requestId = 0;
+  const pending = async (command) => {
+    operation++;
+    await waitFor(async () => (await bridge('requests.length')) === operation, `the setup ${command} IPC`);
+    const request = await bridge('requests.at(-1)');
+    ok(request.command === command, 'The wrong setup operation crossed IPC');
+    ok(
+      Number.isSafeInteger(request.args.requestId) && request.args.requestId > requestId,
+      'Setup did not allocate a new Managed request ID',
+    );
+    requestId = request.args.requestId;
+    ok(isDeepStrictEqual(request.args.destination, destination), 'Setup changed the selected destination');
+    return request.args;
+  };
+  const finish = (result) => bridge(`requests.at(-1).resolve(${J(result)})`);
+  const reply = (verdict, overrides) =>
+    finish({ result: 'server', report: serverReport(verdict, overrides) });
+  const probe = async (again = false) => {
+    await panelButton(again ? 'Check again' : 'Check this server');
+    await pending('probe_managed_server');
+  };
+  const shot = (name) => screenshot(`${name}.png`);
+  const scoped = (selector) => `${SETUP_PANEL} ${selector}`;
+  const scrollTo = (selector, block = 'start') =>
+    evaluate(`document.querySelector(${J(scoped(selector))}).scrollIntoView({block: ${J(block)}})`);
+  const labels = (selector) =>
+    evaluate(`[...document.querySelectorAll(${J(scoped(selector))})]
+    .map(input => input.labels[0].textContent.trim())`);
+
+  await hudShows('Browser Active Fixture', 67);
+  await setView('compact', 'light');
+  await openManager();
+  await shot('01-compact-light-entry');
+  await setupKey(SETUP_LABEL);
+  await setupShows('Check this server');
+  await shot('02-compact-light-read-only');
+  ok((await bridge('requests.length')) === 0, 'Opening setup contacted the server without an action');
+  await setupKey('Check this server');
+  await pending('probe_managed_server');
+  await shot('03-compact-light-probing');
+  await reply('eligible', { warnings: ['low_disk'] });
+  await setupShows('Imp can be set up here.');
+  await shot('04-compact-light-eligible-low-disk');
+  await scrollTo('.confirmations', 'center');
+  const confirmations = await labels('input[type="checkbox"]');
+  ok(confirmations.length === 6, 'Setup did not show six separate TinyFugue confirmations');
+  await shot('05-compact-light-six-confirmations');
+  for (const label of confirmations) await setupKey(label, ' ');
+  const startup = scoped('input[type="radio"]');
+  await waitFor(() => visible(startup), 'the startup file choices');
+  ok(
+    await evaluate(`![...document.querySelectorAll(${J(startup)})].some(input => input.checked)`),
+    'Setup selected a startup file without the player',
+  );
+  await scrollTo('fieldset', 'end');
+  await shot('06-compact-light-startup-unselected');
+  await click(scoped('fieldset > label:last-of-type input[type="radio"]'));
+  const path = scoped('.path-field :is(input, textarea)');
+  await typeInto(path, 'relative-file');
+  ok(
+    await evaluate(`document.querySelector(${J(path)})?.getAttribute('aria-invalid') === 'true'`),
+    'A relative startup path was not marked invalid',
+  );
+  await shot('07-compact-light-custom-startup');
+  const chosenPath = '/home/fixture/client-profiles/tinyfugue/playing.tfrc';
+  await typeInto(path, chosenPath);
+  await scrollTo('details:has(.approval)');
+  await shot('08-compact-light-review');
+  const approval = (await labels('input[type="checkbox"]')).find((label) => label.startsWith('I approve'));
+  ok(
+    approval && approval.includes(destination.sshTarget) && approval.includes(chosenPath),
+    'Consent did not identify both the exact destination and startup file',
+  );
+  const installActions = '.approval + .actions';
+  await scrollTo(installActions, 'end');
+  ok(
+    await evaluate(`document.querySelector(${J(scoped(`${installActions} button`))}).disabled`),
+    'Install was enabled without a separate approval',
+  );
+  await shot('08b-compact-light-awaiting-consent');
+  ok(
+    (await bridge('requests.length')) === operation,
+    'Entering a startup path started installation without consent',
+  );
+  await setupKey(approval, ' ');
+  await scrollTo(installActions, 'end');
+  await shot('09-compact-light-consented');
+  await setupKey('Install on server');
+  const install = await pending('install_managed_server');
+  ok(install.startupFile === chosenPath, 'Installation changed the approved startup path');
+  await setupShows('Stop waiting');
+  await shot('10-compact-light-installing');
+  await setupKey('Stop waiting');
+  await waitFor(
+    async () => (await managed('cancellations.at(-1)?.requestId')) === install.requestId,
+    'Stop waiting to cancel only the identified local install request',
+  );
+  await shot('11-compact-light-stop-waiting');
+  await finish({ result: 'stopped' });
+  await pending('probe_managed_server');
+  await shot('12-compact-light-reconciling');
+  const incomplete = {
+    transaction: 'not_completed',
+    mutation: 'unknown',
+    rollback: 'unknown',
+    capture: 'unknown',
+    historicalVerification: 'not_reached',
+    services: 'not_reached',
+    health: 'not_reached',
+    historyBinding: 'unknown',
+    currentVerification: 'not_verified',
+    discrepancy: 'unknown',
+  };
+  await reply('install_in_progress', {
+    lock: 'held',
+    lastAttempt: setupAttempt({
+      ...incomplete,
+      state: 'running',
+      phase: 'install',
+      reportQuality: 'not_reached',
+    }),
+  });
+  await setupShows('An Imp installation is running on this server.');
+  await shot('13-compact-light-running-install');
+  await probe(true);
+  const installed = { installation: matchingServer, lastAttempt: setupAttempt() };
+  await reply('existing_installation', installed);
+  await setupShows('Continue');
+  await shot('14-compact-light-reconciled');
+  ok(!(await panelText()).includes('Install on server'), 'Reconciliation offered another mutating operation');
+  ok(
+    (await bridge('requests.filter(request => request.command === "install_managed_server").length')) === 1,
+    'Stop or reconciliation started another install',
+  );
+  await panelButton('Back');
+  await waitFor(setupEntryFocused, 'Back to restore focus to the setup entry');
+  await closeManager('escape', MANAGER_TRIGGER);
+  for (const [layout, theme] of [
+    ['compact', 'dark'],
+    ['expanded', 'light'],
+  ]) {
+    await setView(layout, theme);
+    await openManager();
+    await setupEntry();
+    await setupShows('Check this server');
+    await shot(`14-${layout}-${theme}-read-only`);
+    await closeManager('escape', MANAGER_TRIGGER);
+  }
+
+  await setView('expanded', 'dark');
+  await openManager();
+  await shot('15-expanded-dark-entry');
+  await setupEntry();
+  await probe();
+  for (const [file, verdict, overrides] of [
+    ['16-expanded-dark-matching', 'existing_installation', { installation: matchingServer }],
+    [
+      '17-expanded-dark-mismatch',
+      'existing_installation',
+      { installation: { ...matchingServer, version: '1.0.0' } },
+    ],
+    [
+      '18-expanded-dark-direct',
+      'existing_installation',
+      { installation: { ...matchingServer, direct: 'yes' } },
+    ],
+    ['19-expanded-dark-unsafe-paths', 'unsafe_paths', { lock: 'unsafe' }],
+    [
+      '20-expanded-dark-indeterminate',
+      'indeterminate',
+      {
+        installation: {
+          state: 'unknown',
+          version: 'invalid',
+          direct: 'unknown',
+          relay: 'unknown',
+          feed: 'unknown',
+          health: 'unchecked',
+        },
+      },
+    ],
+    [
+      '21-expanded-dark-needs-recovery',
+      'needs_recovery',
+      {
+        lastAttempt: setupAttempt({
+          ...incomplete,
+          state: 'unresolved',
+          phase: 'install',
+          reportQuality: 'missing',
+        }),
+      },
+    ],
+    [
+      '22-expanded-dark-missing-prerequisites',
+      'missing_prerequisites',
+      { missing: ['curl', 'user_manager'] },
+    ],
+    ['23-expanded-dark-platform', 'unsupported_platform', {}],
+    ['24-expanded-dark-account', 'unsupported_account', {}],
+    [
+      '25-expanded-dark-capture-present',
+      'existing_installation',
+      {
+        ...installed,
+        lastAttempt: setupAttempt({ capture: 'present' }),
+      },
+    ],
+    [
+      '26-expanded-dark-capture-manual',
+      'existing_installation',
+      {
+        ...installed,
+        lastAttempt: setupAttempt({ capture: 'review_required' }),
+      },
+    ],
+    [
+      '27-expanded-dark-capture-unknown',
+      'existing_installation',
+      {
+        ...installed,
+        lastAttempt: setupAttempt({ capture: 'unknown', reportQuality: 'missing' }),
+      },
+    ],
+    [
+      '28-expanded-dark-unverified',
+      'needs_recovery',
+      {
+        ...installed,
+        lastAttempt: setupAttempt({
+          state: 'installed_unverified',
+          historicalVerification: 'no',
+          currentVerification: 'not_verified',
+        }),
+      },
+    ],
+    [
+      '29-expanded-dark-services',
+      'existing_installation',
+      {
+        installation: { ...matchingServer, feed: 'inactive', health: 'failed' },
+        lastAttempt: setupAttempt({ services: 'inactive', health: 'failed' }),
+        warnings: ['linger_off'],
+      },
+    ],
+  ]) {
+    await reply(verdict, overrides);
+    await setupShows('What Imp found');
+    ok(
+      !(await panelText()).includes('Install on server'),
+      'A blocked or existing server offered installation',
+    );
+    await shot(file);
+    if (file !== '29-expanded-dark-services') await probe(true);
+  }
+  for (const [file, overrides] of [
+    ['30-expanded-dark-install-capture-present', { capture: 'present' }],
+    ['31-expanded-dark-install-capture-manual', { capture: 'review_required' }],
+    [
+      '32-expanded-dark-install-capture-unknown',
+      {
+        capture: 'unknown',
+        reportQuality: 'missing',
+        historyBinding: 'unknown',
+        discrepancy: 'unknown',
+      },
+    ],
+    [
+      '33-expanded-dark-install-unverified',
+      {
+        state: 'installed_unverified',
+        reason: 'post_verify_failed',
+        historicalVerification: 'no',
+        currentVerification: 'not_verified',
+      },
+    ],
+    ['34-expanded-dark-install-capture-inserted', {}],
+  ]) {
+    await panelButton('Back');
+    await waitFor(setupEntryFocused, 'Back to restored Managed entry');
+    await setupEntry();
+    await probe();
+    await reply('eligible', { tfrc: 'absent' });
+    await setupShows('Imp can be set up here.');
+    ok(
+      (await labels('input[type="radio"]')).length === 0,
+      'Startup selection preceded TinyFugue confirmations',
+    );
+    for (let index = 1; index <= 6; index++) {
+      await click(scoped(`.confirmations > div:nth-child(${index}) input`));
+    }
+    await click(scoped('fieldset > label:first-of-type input[type="radio"]'));
+    await click(scoped('.approval input'));
+    await panelButton('Install on server');
+    const request = await pending('install_managed_server');
+    ok(request.startupFile === '~/tfrc', 'Absent ~/.tfrc was still offered as a startup file');
+    const attempt = setupAttempt({ manuallyResolved: false, currentVerification: 'verified', ...overrides });
+    const verdict = attempt.state === 'installed' ? 'existing_installation' : 'needs_recovery';
+    await finish({
+      result: 'attempt',
+      report: serverReport(verdict, { installation: matchingServer, lastAttempt: attempt }),
+      attempt,
+    });
+    await setupShows('What Imp found');
+    await shot(file);
+  }
+  await setupShows('Continue');
+  await setupKey('Setup progress');
+  const stages = await evaluate(`[...document.querySelectorAll(${J(scoped('.evidence ol > li'))})]
+    .map(item => item.innerText)`);
+  ok(
+    stages.length === 9 &&
+      stages[3].endsWith('Confirmed') &&
+      stages[4].endsWith('Confirmed in installer report') &&
+      stages[6].endsWith('Not checked here') &&
+      stages[7].endsWith('Not applied by setup') &&
+      stages[8].endsWith('Your confirmation needed'),
+    'Setup conflated current verification, capture, Check, Save, or live gameplay',
+  );
+  await scrollTo('.evidence ol', 'center');
+  await shot('35-expanded-dark-nine-stages');
+  await scrollTo('.evidence + .actions', 'end');
+  await shot('35b-expanded-dark-continue');
+  await setupKey('Continue');
+  await syncBrowserViewport();
+  await waitFor(async () => !(await visible(SETUP_PANEL)), 'Continue to return to the Managed form');
+  await focusIs(CHECK, 'Check connection after Continue');
+  await checkShows(CHECK_COPY.progress);
+  const checkArgs = await managed('checks.at(-1)?.args');
+  ok(
+    checkArgs?.requestId > requestId && isDeepStrictEqual(checkArgs.destination, destination),
+    'Continue did not issue a new Managed Check for the same server',
+  );
+  ok((await managed('saves')) === 0, 'Continue saved or connected without explicit consent');
+  await managed(`checks.at(-1).resolve('down')`);
+  await checkShows('Imp is reachable through SSH; waiting for TinyFugue.');
+  await shot('36-expanded-dark-managed-check');
+  await save();
+  await waitFor(async () => (await managed('saves')) === 1, 'explicit Save and connect');
+  ok(
+    (await bridge('requests.filter(request => request.command === "install_managed_server").length')) === 6,
+    'Continue or Save started another install',
+  );
+  await assertNoSecrets(['a'.repeat(64)]);
+}
+
+async function installedServerSetup() {
+  const before = rawConfig();
+  const live = await liveSocketsTo(LOCAL_STATE);
+  for (const [layout, theme] of [
+    ['compact', 'light'],
+    ['expanded', 'dark'],
+  ]) {
+    await setView(layout, theme);
+    await openManager();
+    await choose('client-location', 'remote');
+    await choose('remote-method', 'managed');
+    await typeInto(SSH_HOST, DESTINATION.host);
+    await typeInto(SSH_USER, DESTINATION.username);
+    await typeInto(SSH_PORT, String(DESTINATION.port));
+    await setupKey(SETUP_LABEL);
+    await setupShows('Check this server');
+    await screenshot(`installed-server-setup-${layout}-read-only.png`);
+    await setupKey('Check this server');
+    await setupShows('Check again');
+    await setupShows('SSH could not reach the server.');
+    ok(!(await panelText()).includes('Install on server'), 'Blocked loopback offered a native install');
+    await screenshot(`installed-server-setup-${layout}-blocked.png`);
+    await setupKey('Back');
+    await waitFor(setupEntryFocused, 'installed setup Back to restore launcher focus');
+    ok(
+      (await value(SSH_HOST)) === DESTINATION.host &&
+        (await value(SSH_USER)) === DESTINATION.username &&
+        (await value(SSH_PORT)) === String(DESTINATION.port),
+      'Installed setup did not preserve the draft',
+    );
+    await closeManager('escape', MANAGER_TRIGGER);
+  }
+  ok(
+    bytesAre(before) && live.every((id) => !network.closed.has(id)),
+    'Read-only setup changed the running connection',
+  );
+}
+
 const phases = {
+  'browser-server-setup': browserServerSetup,
+  'server-setup-ui': installedServerSetup,
+  async 'server-setup-capability'() {
+    const option = process.argv.indexOf('--server-archive-manifest');
+    ok(option >= 0, 'Missing the candidate server archive manifest');
+    const manifest = readFileSync(process.argv[option + 1], 'utf8');
+    const version = /^IMP_SERVER_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\r?$/m.exec(manifest)?.[1];
+    const digest = /^IMP_SERVER_ARCHIVE_SHA256=([a-f0-9]{64})\r?$/m.exec(manifest)?.[1];
+    ok(version && digest, 'Candidate server archive manifest is invalid');
+    await waitFor(
+      () => evaluate('typeof window.__TAURI_INTERNALS__?.invoke === "function"'),
+      'the installed native invoke bridge',
+    );
+    const capability = await evaluate('window.__TAURI_INTERNALS__.invoke("server_setup_capability")');
+    ok(
+      capability?.available === true &&
+        capability.version === version &&
+        capability.source === 'preseeded' &&
+        capability.archiveSha256 === digest,
+      'Installed desktop capability does not match the candidate server archive',
+    );
+  },
   async first() {
     await openManager('setup');
     await dialogShows('No connection configured');
@@ -2168,12 +2626,17 @@ async function reportInstalledUiFailure(error) {
 const environment = browser ? 'Controlled Chromium' : 'Installed';
 try {
   if (!Object.hasOwn(phases, phase)) throw new Error(`Unknown phase ${phase}`);
-  const fresh = ['first', 'deferred', 'invalid', 'managed-round-trip'].includes(phase);
+  const fresh = ['first', 'deferred', 'invalid', 'managed-round-trip', 'server-setup-capability'].includes(
+    phase,
+  );
   await cdp('Network.enable');
   if (browser) {
-    await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `(${setupManagedCheckBrowser})()` });
+    const source =
+      `(${setupManagedCheckBrowser})()` +
+      (phase === 'browser-server-setup' ? `;\n(${setupServerSetupBrowser})()` : '');
+    await cdp('Page.addScriptToEvaluateOnNewDocument', { source });
     await reloadPage();
-  } else if (!['managed-diagnostic', 'managed-round-trip'].includes(phase)) {
+  } else if (!['managed-diagnostic', 'managed-round-trip', 'server-setup-capability'].includes(phase)) {
     // Imp's own first navigation must commit first; reloading a pending navigation would cancel it.
     await waitFor(
       () =>

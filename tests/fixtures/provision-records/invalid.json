@@ -1,0 +1,119 @@
+[
+  { "name": "wrong operation", "from": "IMP1 begin=install", "to": "IMP1 begin=probe" },
+  { "name": "end missing", "from": "IMP1 end=install\n", "to": "" },
+  { "name": "end not terminated", "from": "IMP1 end=install\n", "to": "IMP1 end=install" },
+  { "name": "non-LF record", "from": "IMP1 end=install\n", "to": "IMP1 end=install\r\n" },
+  {
+    "name": "extra record after end",
+    "from": "IMP1 end=install\n",
+    "to": "IMP1 end=install\nIMP1 begin=install\n"
+  },
+  { "name": "duplicate fact", "from": "IMP1 account=user", "to": "IMP1 account=user\nIMP1 account=root" },
+  { "name": "missing fact", "from": "IMP1 tfrc=present\n", "to": "" },
+  { "name": "unknown fact", "from": "IMP1 tfrc=present", "to": "IMP1 foobar=sensitive text" },
+  { "name": "unknown enum", "from": "IMP1 tfrc=present", "to": "IMP1 tfrc=broken" },
+  {
+    "name": "wrong admission variant",
+    "from": "IMP1 admitted=20261201T010203Z-0123abcd",
+    "to": "IMP1 refused=existing_installation"
+  },
+  {
+    "name": "duplicate admission",
+    "from": "IMP1 admitted=20261201T010203Z-0123abcd",
+    "to": "IMP1 admitted=20261201T010203Z-0123abcd\nIMP1 preseed_missing=1"
+  },
+  {
+    "name": "attempt id disagreement",
+    "from": "IMP1 o_attempt=20261201T010203Z-0123abcd",
+    "to": "IMP1 o_attempt=20261201T010203Z-aaaaabcd"
+  },
+  { "name": "outcome truncated", "from": "IMP1 o_disposition=installed\n", "to": "" },
+  { "name": "report truncated", "from": "IMP1 r_linger=no\n", "to": "" },
+  {
+    "name": "outcome disposition disagreement",
+    "from": "IMP1 o_disposition=installed",
+    "to": "IMP1 o_disposition=failed_rolled_back"
+  },
+  {
+    "name": "retryable despite recorded mutation",
+    "from": "IMP1 o_mutation=started",
+    "to": "IMP1 o_mutation=none"
+  },
+  {
+    "name": "verified outcome with different archive",
+    "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "to": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  {
+    "name": "verified outcome with missing archive",
+    "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "to": "none"
+  },
+  {
+    "name": "present footprint without version status",
+    "from": "IMP1 imp_version=1.2.3",
+    "to": "IMP1 imp_version=none"
+  },
+  {
+    "name": "existing installation with absent footprint",
+    "from": "IMP1 imp=present",
+    "to": "IMP1 imp=absent"
+  },
+  {
+    "name": "invalid final attempt state",
+    "from": "IMP1 attempt_state=installed",
+    "to": "IMP1 attempt_state=none"
+  },
+  { "name": "report wrong mode", "from": "IMP1 r_mode=fresh_only", "to": "IMP1 r_mode=standard" },
+  {
+    "name": "completed report with unknown version",
+    "from": "IMP1 r_version=1.2.3",
+    "to": "IMP1 r_version=unknown"
+  },
+  {
+    "name": "completed report with wrong version",
+    "from": "IMP1 r_version=1.2.3",
+    "to": "IMP1 r_version=2.3.4"
+  },
+  {
+    "name": "completed report with nonzero transaction exit",
+    "from": "IMP1 r_exit=0",
+    "to": "IMP1 r_exit=4"
+  },
+  {
+    "name": "completed report with wrong startup outcome",
+    "from": "IMP1 r_startup=modified",
+    "to": "IMP1 r_startup=restored"
+  },
+  { "name": "capture contradicts hook flags", "from": "IMP1 r_hook_bom=0", "to": "IMP1 r_hook_bom=1" },
+  {
+    "name": "unconfirmed report masquerades as evidence",
+    "from": "IMP1 o_report=ok",
+    "to": "IMP1 o_report=invalid"
+  },
+  {
+    "name": "installer services not started on completed fresh install",
+    "from": "IMP1 r_services=active",
+    "to": "IMP1 r_services=not_started"
+  },
+  {
+    "name": "completed report health was not reached",
+    "from": "IMP1 r_relay_health=unavailable",
+    "to": "IMP1 r_relay_health=not_reached"
+  },
+  {
+    "name": "completed report linger was not reached",
+    "from": "IMP1 r_linger=no",
+    "to": "IMP1 r_linger=not_reached"
+  },
+  {
+    "name": "live health without an active relay observation",
+    "from": "IMP1 relay=active",
+    "to": "IMP1 relay=inactive"
+  },
+  {
+    "name": "outcome decision absent from grammar",
+    "from": "IMP1 o_reason=none",
+    "to": "IMP1 o_reason=download_failed"
+  }
+]

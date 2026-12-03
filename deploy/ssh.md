@@ -6,10 +6,11 @@ interactive prompt. Both modes use the same server installation.
 
 ## Before you start
 
-- Install on the server as the user who runs TinyFugue and choose **SSH**.
-  The [TinyFugue quick start](../docs/quickstart/tinyfugue-remote.md) covers
-  downloading the bundle through checking live game data. Don't try the desktop
-  tunnel until the server relay is running; `--no-start` doesn't start it.
+- For the published/manual path, install on the server as the user who runs
+  TinyFugue and choose **SSH**. Don't try the desktop tunnel until the relay
+  is running; `--no-start` doesn't start it. The
+  [TinyFugue quick start](../docs/quickstart/tinyfugue-remote.md) also describes
+  the separate, unreleased guided setup candidate.
   Install the [Windows desktop](../docs/install-windows.md) if needed.
 - Use the Windows OpenSSH **Client** from PowerShell on the same computer and
   Windows account that run Imp, not from WSL or from the server. Ask the server
@@ -155,6 +156,25 @@ process uses verified, noninteractive SSH in the foreground and opens no
 additional forwards or listeners. Imp can't enforce this in your OpenSSH
 configuration. Ask the operator to confirm it before running the check if
 you're unsure. The Managed gameplay forward is unchanged.
+
+### Set up Imp on this server (unreleased candidate)
+
+**Check connection** still only checks the SSH stream to an existing Imp
+relay. **Set up Imp on this server** is a separate Managed SSH action and
+requires trusted, noninteractive Windows OpenSSH **and** permission for a
+remote command. **Check this server** runs a fixed, read-only host check;
+**Install on server** runs the fresh-only installer after you approve the
+shown login and startup path. Neither opens a gameplay forward. Imp doesn't
+prompt for a password, update host trust, change SSH settings, or install
+system packages. The proxy and jump requirements above apply to both actions.
+
+Use the [candidate quick start](../docs/quickstart/tinyfugue-remote.md#guided-server-setup-unreleased-candidate)
+for eligibility, the TinyFugue checks, and what the install changes. **Stop
+waiting** doesn't promise remote cancellation. After setup, **Continue**
+runs the existing **Check connection**; only **Save and connect** applies
+the route. A login that needs prompts still uses your own terminal and
+[External SSH](#external-ssh). A forwarding-only login can use Managed SSH
+with a manual server installation, but can't run guided setup.
 
 ### Terminal preflight
 

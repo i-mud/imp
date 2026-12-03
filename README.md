@@ -31,8 +31,10 @@ use the [terminal preflight](deploy/ssh.md#terminal-preflight) instead.
 
 #### What you need
 
-The [remote quick start](docs/quickstart/tinyfugue-remote.md#on-the-linux-server)
-points to the supported server and TinyFugue prerequisites.
+The [remote quick start](docs/quickstart/tinyfugue-remote.md) covers the
+published manual installation and the server and TinyFugue prerequisites.
+Guided server installation is described there for the unreleased candidate;
+it is not part of the published download.
 
 ## First use
 
@@ -42,6 +44,11 @@ The [first-use guide](docs/first-use.md) explains how to check your setup, read
 the HUD, and try optional alerts and actions.
 
 ## Help, bugs, and alpha feedback
+
+Independent alpha recruitment is paused, including the screened local Mudlet
+route, pending owner acceptance of guided server setup on published artifacts.
+The [pilot conditions](docs/roadmap.md#slice-28---external-alpha-readiness)
+are unchanged.
 
 - **Setup help:** Start with [troubleshooting](docs/troubleshooting.md) to
   distinguish a connection problem from a missing or stale game feed.

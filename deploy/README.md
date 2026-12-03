@@ -7,6 +7,10 @@ isolation: other local users and processes can reach the unauthenticated relay.
 Use a single-user host or one where all host-local users and processes are
 mutually trusted. Untrusted multi-user hosts are unsupported.
 
+For published releases without guided setup, follow the manual instructions
+below. The [guided Managed SSH quick start](../docs/quickstart/tinyfugue-remote.md#guided-server-setup-unreleased-candidate)
+describes the unreleased candidate, not an available published feature.
+
 ## Install from a release bundle
 
 Install **on the Linux host**, as the user who runs TinyFugue. Do not
@@ -110,6 +114,24 @@ or follow the [Direct WSS instructions](direct-wss.md) for Direct.
 ./install.sh
 ```
 
+### Advanced: fresh-only and installation reports
+
+With a bundle that supports these options, `--fresh-only --connection ssh
+--tf-startup FILE` refuses existing or uncertain deployments instead of
+upgrading. It rechecks under the shared per-user
+[install lock](operator-reference.md#installation-lock),
+`~/.local/state/imp-install.lock`. Never run an older installer (v0.12.0 or
+earlier) alongside a newer one or guided setup: older installers ignore the
+lock. Don't delete the lock to get around a refusal.
+
+`--report FILE` takes a new absolute path under your home in a safe existing
+directory. It records the transaction, mutation, rollback, startup and service
+results separately. Exit 4 after a completed install leaves it in place:
+a report may be missing or visible but not durably published. A standard-mode
+report, including `rollback=retained`, cannot establish safe guided retry.
+See the [fresh-only reference](operator-reference.md#fresh-only-installation-and-reports)
+for permissions, status codes and report guarantees.
+
 ### User lingering
 
 To keep Imp running after logout and start it on reboot without an interactive
@@ -174,6 +196,48 @@ Only one installer run per user proceeds at a time; see the
 [installation lock](operator-reference.md#installation-lock). For an install
 that must refuse any existing or uncertain installation, see the advanced
 [fresh-only installation](operator-reference.md#fresh-only-installation-and-reports).
+
+## Preseed the candidate archive
+
+The unreleased Managed SSH candidate uses the exact server archive from the
+same workflow run as the Windows installer. Have the operator place it at
+`~/.imp-provision/incoming/imp-server-VERSION-linux-x86_64.tar.gz`. The
+provisioning and incoming directories must be real, account-owned mode `700`
+directories; the archive must be an owned regular file, not a link. The
+desktop's embedded digest still applies. Published bundles are not substitutes.
+
+## Guided setup recovery
+
+1. If setup is still busy, wait and check again. Losing the connection or
+   choosing **Stop waiting** does not establish that the runner stopped or
+   that it finished. A held shared lock does not identify which install
+   holds it. Never remove the lock or start another installer to test it.
+2. If the attempt is unresolved or the install completed without verification,
+   preserve `~/.imp-provision/attempts/<id>/` for every affected attempt.
+   Review its `runner.log`, `install.log`, `report` and `outcome` if present,
+   any retained bundle, the installer's `~/.imp-install-rollback.*` and
+   `~/.local/share/imp/.install-backup.*` directories, and the startup file's
+   `*.imp-backup.*`. A phase, `started` marker, or absent footprint alone
+   cannot establish that nothing changed. Keep these records private.
+3. As the affected account, establish whether a completed installation should
+   remain or whether the failed install has been fully restored. Check the
+   startup bytes against the original backup, release/`current` paths,
+   configuration, user units and links, and the actual relay/feed state.
+   For existing Direct deployments, use the
+   [Direct recovery instructions](operator-reference.md#existing-direct-credentials-and-recovery)
+   instead of changing them to make guided setup pass. Ask the server operator
+   if restoration or ownership is uncertain. Do not repair permissions or
+   ACLs blindly, remove backups just to pass readiness, or retry while
+   mutation, restoration or service state is unknown.
+4. Only after resolving the state, create an owned, non-symlink regular file
+   called `resolved` inside that attempt directory (use mode `600`). This is
+   an operator acknowledgment, not proof of rollback, installation or matching
+   bytes. Imp checks **all** attempts and still refuses if another attempt is
+   unresolved, an installation or recovery backup remains, or any other
+   readiness check fails. For a retained working install, use **Check
+   connection**, not another install. For a failed install, retry only after the
+   read-only server check says the host is eligible, then explicitly approve
+   another attempt.
 
 ## Further reference
 
